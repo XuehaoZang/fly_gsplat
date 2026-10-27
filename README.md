@@ -138,9 +138,10 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
   5. 左右翻转纠正：平滑体坐标系里左翅展指向右侧且右翅展指向左侧时交换两翅（`wing_swapped`）。
   6. 弦向 = 平板法向 × 翅展；符号 = 前缘朝运动方向（翅展的帧间变化）+ 逐帧连续链（`wing.resolve_chord_signs`）。
   7. φ/θ/η 在**平滑后的体坐标系**里计算（逐帧体坐标系下的值保留为 `*_rawbody`）。φ、η 以整段圆均值为中心表示（不在 ±180° 处折回，切口远离数据，也不会像逐帧 unwrap 那样累积整圈漂移）。
+  角度约定与 JEB 外壳法（`hullAna_class.bodyAngles/wingAngles`）相同，用 JEB 自己的向量逐帧核对过（9 个角度差 0.000°）：φ 的侧向参考是 x_sp × n_sp，前拍极限附近 ≈ 0°、后拍极限附近 ≈ 180°，左右翅相同；拍动平面法向 = x_body 绕 y_body 转 −45°，朝下时改转 +45°。
   8. 翅角平滑（`smooth.py`，移植 MATLAB `smoothWingAngles.m`，窗口按 fps 换算）：`wing_masked` 帧（segment 低置信即两翅粘连，或平板内点质量 < 0.4）和段首段尾帧当作缺失，PCHIP 补；另加 φ 自身 Hampel；η 判反段（与迭代参考相差 > 90°）只在计算平滑曲线时翻转 180°，原始 η 和弦向量不改 → `phi/theta/eta_{L,R}_smooth`。
 - `angles.csv` 每帧一行：`frame_id, yaw, pitch, roll, phi/theta/eta_{L,R}, sp_normal_*, chord_conf_L/R, span_L/R_*, chord_L/R_*, status`，plate 时另有 `plate_flat/mass/n_{L,R}, roll_keyframe, segment_low_conf, wing_swapped, wing_masked_{L,R}`，以及 `yaw/pitch/roll_smooth, *_rawbody, phi/theta/eta_{L,R}_smooth, eta_flipfix_{L,R}`。角度单位为度；失败帧为 NaN，原因写在 `status`。向量列写回输入点云的坐标系。
-- 合成数据（LOW/MID/HIGH 各 1 段，排除段首段尾，扣除常数偏差后的 RMSE，2026-10-27）：身体 yaw 1.7–2.7°、pitch 0.8–1.0°、roll 3.8–8.4°；翅（平滑后）φ 6.5–10.4°、θ 10.5–13.5°、η 9.6–12.5°。改动前（不 clean、对角线法、原始值）分别约为 yaw 11–32°、φ 20–41°、θ 17–22°、η 63–111°。θ 是目前最大的缺口。
+- 合成数据（LOW/MID/HIGH 各 1 段，排除段首段尾，扣除常数偏差后的 RMSE，2026-10-27；注意这 3 段的重建用渲染器给的 GT 表面点作 `init_points.ply`，数字偏乐观，以 eval/synth 的新评测为准）：身体 yaw 1.7–2.7°、pitch 0.8–1.0°、roll 3.8–8.4°；翅（平滑后）φ 6.5–10.4°、θ 10.5–13.5°、η 9.6–12.5°。改动前（不 clean、对角线法、原始值）分别约为 yaw 11–32°、φ 20–41°、θ 17–22°、η 63–111°。θ 是目前最大的缺口。
 - 已知问题：真实数据里两翅粘连（segment 低置信）占 10–19% 的帧，换向处会出现 10–16 帧的屏蔽缺口，缺口旁若恰有离群帧会把平滑曲线拉出过冲（如 009 的 1100–1120 帧）。
 
 ---
