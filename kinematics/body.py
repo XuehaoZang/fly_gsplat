@@ -3,7 +3,7 @@
 x_body：体长轴（头向），通常由 body_axis.sequence_x_body 给出；缺失时退回本帧 PCA 主轴并令其朝上。
 y_body：右翅根 -> 左翅根，投影到垂直 x_body 的平面；也可以由调用方直接给出（如关键帧 roll 插值，见 y_body_from_roll）。
 z_body = x_body × y_body。
-n_sp：拍动平面法向，x_body 绕 y_body 转 -45°。
+n_sp：拍动平面法向，x_body 绕 y_body 转 -45°；朝下时改转 +45°（同 JEB）。
 翅根位置用"远端点 + 最大连通分量"求质心（far+CC）。
 """
 from __future__ import annotations
@@ -123,6 +123,14 @@ def y_body_from_roll(x_body: np.ndarray, roll_deg: float) -> np.ndarray:
     return math.cos(r) * e_y + math.sin(r) * e_z
 
 
+def stroke_plane_normal(x_body: np.ndarray, y_body: np.ndarray) -> np.ndarray:
+    """拍动平面法向：x_body 绕 y_body 转 -45°；结果朝下（与 UP 点积 < 0）时改转 +45°（同 JEB BodyAxesYZ）。"""
+    n_sp = geo.rodrigues_rotate(x_body, y_body, math.radians(-STROKE_PLANE_PITCH_DEG))
+    if float(np.dot(n_sp, UP)) < 0.0:
+        n_sp = geo.rodrigues_rotate(x_body, y_body, math.radians(STROKE_PLANE_PITCH_DEG))
+    return n_sp
+
+
 def estimate_body_frame(
     body_xyz: np.ndarray,
     wingL_xyz: np.ndarray,
@@ -148,7 +156,7 @@ def estimate_body_frame(
     z_body = np.cross(x_body, y_body)
     z_body = z_body / np.linalg.norm(z_body)
 
-    n_sp = geo.rodrigues_rotate(x_body, y_body, math.radians(-STROKE_PLANE_PITCH_DEG))
+    n_sp = stroke_plane_normal(x_body, y_body)
 
     yaw = math.degrees(math.atan2(x_body[1], x_body[0]))
     pitch = 90.0 - math.degrees(math.acos(np.clip(np.dot(x_body, UP), -1.0, 1.0)))

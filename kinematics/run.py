@@ -38,7 +38,7 @@ from scipy.interpolate import make_smoothing_spline
 
 from utils import geometry as geo
 from .body import (
-    STROKE_PLANE_PITCH_DEG, BodyFrame, _calculate_roll, estimate_body_frame, y_body_from_roll, zero_roll_basis,
+    BodyFrame, _calculate_roll, estimate_body_frame, stroke_plane_normal, y_body_from_roll, zero_roll_basis,
 )
 from segment.motion import half_window_for_fps
 from .body_axis import sequence_x_body
@@ -402,7 +402,7 @@ def wing_angles_in_smoothed_frame(df: pd.DataFrame) -> pd.DataFrame:
             continue
         x_body = x_body_from_angles(yaw, pitch)
         y_body = y_body_from_roll(x_body, roll)
-        n_sp = geo.rodrigues_rotate(x_body, y_body, np.radians(-STROKE_PLANE_PITCH_DEG))
+        n_sp = stroke_plane_normal(x_body, y_body)
         frame = BodyFrame(x_body=x_body, y_body=y_body, z_body=np.cross(x_body, y_body), n_sp=n_sp,
                           yaw=yaw, pitch=pitch, roll=roll, body_cm=np.full(3, np.nan))
         df.loc[i, ["sp_normal_x", "sp_normal_y", "sp_normal_z"]] = n_sp

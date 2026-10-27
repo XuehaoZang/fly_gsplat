@@ -56,13 +56,14 @@ def estimate_span(wing_xyz: np.ndarray, body_frame: BodyFrame) -> np.ndarray:
 
 
 def phi_theta(span: np.ndarray, body_frame: BodyFrame, side: str) -> tuple[float, float]:
-    """φ：翅展在拍动平面内相对 x_body 的方位角；θ：翅展偏离拍动平面的角度。单位为度。"""
+    """φ：翅展在拍动平面内相对 x_body 的方位角，[0, 360)，前拍极限附近为 0、后拍极限附近为 180，左右翅相同；
+    θ：翅展偏离拍动平面的角度。单位为度。与 JEB hullAna_class.wingAngles 相同：侧向参考是 x_sp × n_sp（不是 y_body）。"""
     n_sp = body_frame.n_sp
     x_sp = geo.project_onto_plane(body_frame.x_body, n_sp)
-    y_sp = geo.project_onto_plane(body_frame.y_body, n_sp)
+    y_ref = np.cross(x_sp, n_sp)
     span_sp = geo.project_onto_plane(span, n_sp)
 
-    phi = math.degrees(math.atan2(SIGN_LEFT[side] * float(np.dot(span_sp, y_sp)), float(np.dot(span_sp, x_sp))))
+    phi = math.degrees(math.atan2(SIGN_LEFT[side] * float(np.dot(span_sp, y_ref)), float(np.dot(span_sp, x_sp)))) % 360.0
     theta = 90.0 - math.degrees(math.acos(np.clip(np.dot(n_sp, span), -1.0, 1.0)))
     return phi, theta
 
