@@ -11,3 +11,9 @@ logs/
 __pycache__/
 *.egg-info/
 .pytest_cache/
+
+# third-party code fetched by scripts (e.g. eval/matlab_baseline/fetch_jeb.sh)
+third_party/
+
+# experiment sandboxes (strategy notes, agent repo masters) — not part of the skeleton
+sandbox/
