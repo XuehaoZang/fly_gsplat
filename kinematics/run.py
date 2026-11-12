@@ -1,7 +1,7 @@
 """第 5 步 kinematics：一段连续帧的 `_labeled.csv` -> angles.csv。
 
     python -m kinematics.run --run <recon_dir> --up=-z --fps 16000 [--param-set ratio3_sh0_dense]
-        [--wing-method {plate,diag}] [--roll {keyframe,hinge}] [--out-name angles.csv]
+        [--wing-method {plate,diag}] [--roll {keyframe,hinge}] [--out-name angles.csv] [--body-axes <csv>]
 
 --up：输入点云坐标系里哪个方向朝上（必填）。真实 4 相机（easyWand 标定）是 -z，合成数据是 +z。
 计算前先转到 +z 朝上的实验室坐标系；头的方向默认取朝上的一端（锚点帧和链重启时），见 body_axis.py。
@@ -26,6 +26,10 @@
 7. 翅角平滑：phi/theta/eta_{L,R}_smooth（smooth.smooth_wing_angles，移植 MATLAB smoothWingAngles.m）。
    wing_masked 帧（segment 低置信即两翅粘连，或平板内点质量低）和段首段尾帧当作缺失、由 PCHIP 补；
    η 判反段（与迭代参考相差 > 90°）只在计算平滑曲线时翻转 180°（eta_flipfix），原始 η 和弦向量不改。
+
+--body-axes（只供评分器的体轴 Oracle 用，方法本身不用）：CSV，列 frame_id 加 x_body_{x,y,z} 和/或 y_body_{x,y,z}
+（输入点云坐标系）。给了 x_body 就替换第 2 步 sequence_x_body 的结果；给了 y_body 就由它（投影到 x_body 的垂面）
+直接定每帧 roll，不再用关键帧。其余（平滑、左右翻转纠正、翅角）照常。只支持 plate。
 """
 from __future__ import annotations
 
@@ -220,11 +224,14 @@ def _compute_angles_diag(frames: dict[int, FrameParts]) -> pd.DataFrame:
 
 
 def _compute_angles_plate(
-    frames: dict[int, FrameParts], roll_method: str, span_source: str, fps: float
+    frames: dict[int, FrameParts], roll_method: str, span_source: str, fps: float,
+    body_axes: tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None = None,
 ) -> pd.DataFrame:
     """平板法：先整段算翅展、体坐标系和未定号弦线，再整段定号弦向，最后算 η。"""
     frame_ids = sorted(frames)
     x_body_table = sequence_x_body(frames)
+    ext_x, ext_y = body_axes if body_axes is not None else ({}, {})
+    x_body_table.update({f: geo.unit(v) for f, v in ext_x.items() if f in frames})
     fits = _plate_fits(frames, span_source)
 
     # 翅展只依赖平板和体质心，与 roll 无关，先整段算出
@@ -244,7 +251,13 @@ def _compute_angles_plate(
                 span_err[(fid, side)] = str(e)
 
     roll_table, key_frames, period = ({}, set(), 0)
-    if roll_method == "keyframe":
+    if ext_y:
+        for fid, y in ext_y.items():
+            x_body = x_body_table.get(fid)
+            if fid in frames and x_body is not None and np.all(np.isfinite(x_body)):
+                yaw, pitch, _, _ = zero_roll_basis(x_body)
+                roll_table[fid] = float(np.degrees(_calculate_roll(yaw, pitch, geo.project_onto_plane(y, x_body))))
+    elif roll_method == "keyframe":
         roll_table, key_frames, period = keyframe_roll(frames, x_body_table, fits, spans, fps)
         print(f"[kinematics] wingbeat period {period} frames, {len(key_frames)} roll keyframes")
 
@@ -265,7 +278,7 @@ def _compute_angles_plate(
             continue
         try:
             y_body = None
-            if roll_method == "keyframe":
+            if roll_method == "keyframe" or ext_y:
                 x_body = x_body_table.get(fid)
                 if fid not in roll_table or x_body is None:
                     raise ValueError("no keyframe roll / x_body for this frame")
@@ -333,16 +346,30 @@ def _compute_angles_plate(
     return pd.DataFrame([rows[f] for f in frame_ids], columns=columns)
 
 
+def load_body_axes(path: Path, to_lab: np.ndarray) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """--body-axes CSV -> (frame_id -> x_body, frame_id -> y_body)，实验室坐标；缺的列返回空表。"""
+    df = pd.read_csv(path)
+    out = []
+    for vec in ("x_body", "y_body"):
+        cols = [f"{vec}_{c}" for c in "xyz"]
+        out.append({int(f): to_lab @ v for f, v in zip(df["frame_id"], df[cols].to_numpy(float))}
+                   if set(cols) <= set(df.columns) else {})
+    return out[0], out[1]
+
+
 def compute_angles(
     frames: dict[int, FrameParts], fps: float, wing_method: str = "plate", roll_method: str = "keyframe",
     span_source: str = "comp3",
+    body_axes: tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None = None,
 ) -> pd.DataFrame:
     """frame_id -> FrameParts（必须是一段连续帧）-> 每帧一行的角度表（含平滑后的身体角度列）。"""
     if roll_method == "keyframe" and wing_method != "plate":
         raise ValueError("--roll keyframe needs --wing-method plate")
     if wing_method == "plate":
-        df = _compute_angles_plate(frames, roll_method, span_source, fps)
+        df = _compute_angles_plate(frames, roll_method, span_source, fps, body_axes)
     else:
+        if body_axes is not None:
+            raise ValueError("--body-axes needs --wing-method plate")
         df = _compute_angles_diag(frames)
     trusted = df["frame_id"].isin(full_window_frames(sorted(frames), fps)).to_numpy()
     df["yaw_smooth"], df["pitch_smooth"], df["roll_smooth"] = smooth_body_angles(
@@ -425,6 +452,7 @@ def main() -> None:
     ap.add_argument("--wing-method", default="plate", choices=("plate", "diag"), help="diag：旧的对角线法（对照）")
     ap.add_argument("--roll", default="keyframe", choices=("keyframe", "hinge"), help="hinge：旧的逐帧翅根 roll（对照）")
     ap.add_argument("--out-name", default="angles.csv")
+    ap.add_argument("--body-axes", type=Path, help="评分器体轴 Oracle 用：外部 x_body / y_body（见文件头）")
     args = ap.parse_args()
 
     paths = discover_frames(args.run / args.param_set)
@@ -434,7 +462,8 @@ def main() -> None:
     to_lab = DATA_TO_LAB[args.up]
     frames = {fid: load_parts(p, to_lab, with_cov=args.wing_method == "plate") for fid, p in paths.items()}
 
-    df = compute_angles(frames, args.fps, args.wing_method, args.roll)
+    body_axes = load_body_axes(args.body_axes, to_lab) if args.body_axes else None
+    df = compute_angles(frames, args.fps, args.wing_method, args.roll, body_axes=body_axes)
     for vec in ("sp_normal", "span_L", "span_R", "chord_L", "chord_R"):  # 向量写回输入坐标系（to_lab 是自己的逆）
         cols = [f"{vec}_x", f"{vec}_y", f"{vec}_z"]
         df[cols] = df[cols].to_numpy() @ to_lab
