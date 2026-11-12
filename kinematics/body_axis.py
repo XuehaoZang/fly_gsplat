@@ -13,7 +13,7 @@ from dataclasses import replace
 import numpy as np
 
 from utils import geometry as geo
-from .body import UP, end_centroids
+from .body import UP, end_centroids, wing_hinge
 from .io import FrameParts
 
 MIN_BODY_POINTS = 10
@@ -25,6 +25,13 @@ EIGVAL_RATIO_ANCHOR_THRESHOLD = 0.2
 """锚点条件：体点云 PCA 第二/第一特征值之比 < 该值（足够细长）。"""
 
 _RESET_METHODS = ("anchor_guide", "pca_up_fallback")
+
+HEAD_SIGN_METHODS = ("anchor", "piece_up", "piece_hinge")
+HEAD_SIGN_LEVEL_DEG = 10.0
+"""piece_hinge：链段 |median pitch| 低于该值（度）视为接近水平，sin(pitch) 证据太弱、易被几度的重建误差翻号，
+改用翅根判据；真实段 pitch 约 35–55°，远在其上，不会触发。"""
+HEAD_SIGN_MIN_WING_POINTS = 6
+"""翅根判据：两翅点数都至少这么多才算翅根（太少时端点质心无意义）。"""
 
 
 def _angle_deg(a: np.ndarray, b: np.ndarray) -> float:
@@ -145,16 +152,98 @@ def _flip_by_anchors(
     return corrected
 
 
+def _chain_pieces(
+    frame_ids: list[int], axes: dict[int, np.ndarray], methods: dict[int, str]
+) -> list[list[int]]:
+    """把引导链切成链段（各段内头尾符号一致）。切点：链重启、帧号不连续、失败帧、相邻有效帧 x 点积 < 0（保险）。"""
+    pieces: list[list[int]] = []
+    cur: list[int] = []
+    for fid in frame_ids:
+        a = axes.get(fid)
+        if a is None or np.any(np.isnan(a)):
+            if cur:
+                pieces.append(cur)
+            cur = []
+            continue
+        if cur and (fid - cur[-1] > 1 or methods.get(fid, "") in _RESET_METHODS
+                    or float(np.dot(axes[cur[-1]], a)) < 0.0):
+            pieces.append(cur)
+            cur = []
+        cur.append(fid)
+    if cur:
+        pieces.append(cur)
+    return pieces
+
+
+def _hinge_evidence(frames: dict[int, FrameParts], piece: list[int], axes: dict[int, np.ndarray]) -> list[float]:
+    """c_t = (两翅根中点 - 体点质心)·x_t / L_t，L_t = 体点沿 x_t 的跨度。翅根在胸部，在体质心的头侧，c_t > 0。"""
+    out = []
+    for fid in piece:
+        p = frames[fid]
+        if len(p.wing_L) < HEAD_SIGN_MIN_WING_POINTS or len(p.wing_R) < HEAD_SIGN_MIN_WING_POINTS:
+            continue
+        try:
+            body_cm = p.body.mean(axis=0)
+            h = 0.5 * (wing_hinge(p.wing_L, body_cm) + wing_hinge(p.wing_R, body_cm))
+            x = axes[fid]
+            proj = (p.body - body_cm) @ x
+            length = float(proj.max() - proj.min())
+            c = float(np.dot(h - body_cm, x)) / length
+        except Exception:  # noqa: BLE001
+            continue
+        if np.isfinite(c):
+            out.append(c)
+    return out
+
+
+def _flip_by_pieces(
+    frames: dict[int, FrameParts], frame_ids: list[int], axes: dict[int, np.ndarray],
+    methods: dict[int, str], head_sign: str,
+) -> dict[int, np.ndarray]:
+    """每个链段一个符号。piece_up：S = Σ sin(pitch_t) < 0 则整段取反。piece_hinge：|median pitch| < HEAD_SIGN_LEVEL_DEG
+    时改用 median(c_t) < 0 则取反（无可用帧退回 piece_up）。"""
+    corrected = dict(axes)
+    pieces = _chain_pieces(frame_ids, axes, methods)
+    log = []
+    for piece in pieces:
+        sin_p = np.array([float(np.dot(axes[f], UP)) for f in piece])
+        crit, evid = "up", float(sin_p.sum())
+        flip = evid < 0.0
+        if head_sign == "piece_hinge":
+            med_pitch = float(np.degrees(np.arcsin(np.clip(np.median(sin_p), -1.0, 1.0))))
+            if abs(med_pitch) < HEAD_SIGN_LEVEL_DEG:
+                c = _hinge_evidence(frames, piece, axes)
+                if c:
+                    crit, evid = "hinge", float(np.median(c))
+                    flip = evid < 0.0
+                else:
+                    crit = "up(no_hinge)"
+        if flip:
+            for f in piece:
+                corrected[f] = -corrected[f]
+        log.append(f"{piece[0]}-{piece[-1]}:{crit}={evid:+.4g}:{'flip' if flip else 'keep'}")
+    print(f"[kinematics] head-sign {head_sign}: {len(pieces)} pieces; " + "; ".join(log))
+    return corrected
+
+
 def sequence_x_body(
-    frames: dict[int, FrameParts], body_points: dict[int, np.ndarray] | None = None
+    frames: dict[int, FrameParts], body_points: dict[int, np.ndarray] | None = None,
+    head_sign: str = "anchor",
 ) -> dict[int, np.ndarray]:
     """frame_id -> 单位 x_body。体点数不足或链失败的帧不在表里（由 body.py 退回单帧 PCA）。
     body_points（--body-method volume）：frame_id -> 替代 parts.body 的体点（体素中心），锚点 PCA、锚点处的体质心、
-    引导链、端点质心都用它；表里没有的帧用原 parts.body。翅点不变。"""
+    引导链、端点质心都用它；表里没有的帧用原 parts.body。翅点不变。
+    head_sign：头尾符号判定。anchor = 锚点校验（_flip_by_anchors，默认）；piece_up / piece_hinge = 按链段投票
+    （_flip_by_pieces，不用锚点校验，锚点只作链重启的引导）。"""
+    if head_sign not in HEAD_SIGN_METHODS:
+        raise ValueError(f"unknown head_sign {head_sign}")
     if body_points:
         frames = {fid: (replace(p, body=body_points[fid]) if fid in body_points else p) for fid, p in frames.items()}
     frame_ids = sorted(fid for fid, p in frames.items() if len(p.body) >= MIN_BODY_POINTS)
     anchor_axes = detect_anchors(frames, frame_ids)
     axes, methods = _guide_chain(frames, frame_ids, anchor_axes)
-    corrected = _flip_by_anchors(frame_ids, axes, methods, anchor_axes)
+    if head_sign == "anchor":
+        corrected = _flip_by_anchors(frame_ids, axes, methods, anchor_axes)
+    else:
+        corrected = _flip_by_pieces(frames, frame_ids, axes, methods, head_sign)
     return {fid: a for fid, a in corrected.items() if not np.any(np.isnan(a))}

@@ -194,8 +194,9 @@ def volume_body_points(frames: dict[int, FrameParts]) -> tuple[dict[int, np.ndar
 
 
 def _compute_angles_diag(frames: dict[int, FrameParts],
-                         body_points: dict[int, np.ndarray] | None = None) -> pd.DataFrame:
-    x_body_table = sequence_x_body(frames, body_points)
+                         body_points: dict[int, np.ndarray] | None = None,
+                         head_sign: str = "anchor") -> pd.DataFrame:
+    x_body_table = sequence_x_body(frames, body_points, head_sign)
     prev_chord: dict[str, np.ndarray | None] = {"wing_L": None, "wing_R": None}
 
     rows = []
@@ -248,10 +249,11 @@ def _compute_angles_plate(
     frames: dict[int, FrameParts], roll_method: str, span_source: str, fps: float,
     body_axes: tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None = None,
     body_points: dict[int, np.ndarray] | None = None,
+    head_sign: str = "anchor",
 ) -> pd.DataFrame:
     """平板法：先整段算翅展、体坐标系和未定号弦线，再整段定号弦向，最后算 η。"""
     frame_ids = sorted(frames)
-    x_body_table = sequence_x_body(frames, body_points)
+    x_body_table = sequence_x_body(frames, body_points, head_sign)
     ext_x, ext_y = body_axes if body_axes is not None else ({}, {})
     x_body_table.update({f: geo.unit(v) for f, v in ext_x.items() if f in frames})
     fits = _plate_fits(frames, span_source)
@@ -384,6 +386,7 @@ def compute_angles(
     span_source: str = "comp3",
     body_axes: tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None = None,
     body_method: str = "points",
+    head_sign: str = "anchor",
 ) -> pd.DataFrame:
     """frame_id -> FrameParts（必须是一段连续帧）-> 每帧一行的角度表（含平滑后的身体角度列）。"""
     if roll_method == "keyframe" and wing_method != "plate":
@@ -396,11 +399,11 @@ def compute_angles(
     elif body_method != "points":
         raise ValueError(f"unknown body_method {body_method}")
     if wing_method == "plate":
-        df = _compute_angles_plate(frames, roll_method, span_source, fps, body_axes, body_points)
+        df = _compute_angles_plate(frames, roll_method, span_source, fps, body_axes, body_points, head_sign)
     else:
         if body_axes is not None:
             raise ValueError("--body-axes needs --wing-method plate")
-        df = _compute_angles_diag(frames, body_points)
+        df = _compute_angles_diag(frames, body_points, head_sign)
     trusted = df["frame_id"].isin(full_window_frames(sorted(frames), fps)).to_numpy()
     df["yaw_smooth"], df["pitch_smooth"], df["roll_smooth"] = smooth_body_angles(
         df["yaw"].to_numpy(), df["pitch"].to_numpy(), df["roll"].to_numpy(), fps, trusted)
@@ -487,6 +490,9 @@ def main() -> None:
     ap.add_argument("--body-axes", type=Path, help="评分器体轴 Oracle 用：外部 x_body / y_body（见文件头）")
     ap.add_argument("--body-method", default="points", choices=("points", "volume"),
                     help="x_body 的体点：points = 高斯中心（默认）；volume = 高斯铺成的实心体素（见文件头）")
+    ap.add_argument("--head-sign", default="anchor", choices=("anchor", "piece_up", "piece_hinge"),
+                    help="x_body 头尾符号：anchor = 锚点校验（默认）；piece_up = 每个链段按 Σsin(pitch) 定号；"
+                         "piece_hinge = 链段近水平（|median pitch|<10°）时改用翅根在体质心头侧定号")
     args = ap.parse_args()
 
     paths = discover_frames(args.run / args.param_set)
@@ -499,7 +505,7 @@ def main() -> None:
 
     body_axes = load_body_axes(args.body_axes, to_lab) if args.body_axes else None
     df = compute_angles(frames, args.fps, args.wing_method, args.roll, body_axes=body_axes,
-                        body_method=args.body_method)
+                        body_method=args.body_method, head_sign=args.head_sign)
     for vec in ("sp_normal", "span_L", "span_R", "chord_L", "chord_R"):  # 向量写回输入坐标系（to_lab 是自己的逆）
         cols = [f"{vec}_x", f"{vec}_y", f"{vec}_z"]
         df[cols] = df[cols].to_numpy() @ to_lab
