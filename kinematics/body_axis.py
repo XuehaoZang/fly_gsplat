@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from utils import geometry as geo
@@ -143,8 +145,14 @@ def _flip_by_anchors(
     return corrected
 
 
-def sequence_x_body(frames: dict[int, FrameParts]) -> dict[int, np.ndarray]:
-    """frame_id -> 单位 x_body。体点数不足或链失败的帧不在表里（由 body.py 退回单帧 PCA）。"""
+def sequence_x_body(
+    frames: dict[int, FrameParts], body_points: dict[int, np.ndarray] | None = None
+) -> dict[int, np.ndarray]:
+    """frame_id -> 单位 x_body。体点数不足或链失败的帧不在表里（由 body.py 退回单帧 PCA）。
+    body_points（--body-method volume）：frame_id -> 替代 parts.body 的体点（体素中心），锚点 PCA、锚点处的体质心、
+    引导链、端点质心都用它；表里没有的帧用原 parts.body。翅点不变。"""
+    if body_points:
+        frames = {fid: (replace(p, body=body_points[fid]) if fid in body_points else p) for fid, p in frames.items()}
     frame_ids = sorted(fid for fid, p in frames.items() if len(p.body) >= MIN_BODY_POINTS)
     anchor_axes = detect_anchors(frames, frame_ids)
     axes, methods = _guide_chain(frames, frame_ids, anchor_axes)
