@@ -130,7 +130,12 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 
 - 入口 `kinematics/run.py`。输入：`<run>/<param_set>/` 下一段连续帧的 `_labeled.csv`（平板法另读同目录的 `splat.ply` + `dataparser_transforms.json`），`--up`（输入点云坐标系里哪个方向朝上）和 `--fps`（真实 4 相机 16000，合成 5000），都必填。输出：`<run>/kinematics/angles.csv`（`--out-name` 可改名）。
 - 坐标系：**真实 4 相机的 easyWand 坐标系里 −z 朝上**（三台侧向相机的图像上方都指向 −z；翅根中点相对体轴的偏移也指向 −z），所以真实数据用 `--up=-z`（要带等号，否则 `-z` 会被当成选项）；合成数据的 GT 是 +z 朝上，用 `--up=+z`。计算前先转到 +z 朝上的实验室坐标系（−z 时绕 x 轴转 180°），角度都在这个坐标系里定义；头默认取朝上的一端。TODO：按体点云的质心分布判断头尾。
-- 步骤（默认 `--wing-method plate --roll keyframe`；旧方法 `diag`（对角线弦向）/`hinge`（逐帧翅根 roll）保留作对照）：
+- **默认**（2026-11-12，沙箱 T1/T2 验证后合入）：`--wing-method plate --body-method volume --head-sign piece_up --roll hinge_near_med`。
+  - `--body-method {points,volume}`：volume = x_body 的体点换成 body 高斯铺成的实心体素（30 µm 格，26 连通最大块）的体素中心；旧默认 points（高斯中心）。第 5 步耗时约 +25%。
+  - `--head-sign {anchor,piece_up}`：piece_up = 每个引导链段按 Σsin(pitch) 定头尾（修好近水平姿态的头尾翻转）；旧默认 anchor（锚点校验）。链内的 180° 翻转没有兜底。
+  - `--roll {keyframe,hinge,hinge_near_med}`：hinge_near_med = y_body 取左右翅根连线，翅根取平板最大连通块里离体轴最近 10% 高斯的不透明度加权质心，逐帧 roll 取 1 个拍动周期的滑动圆中位数；旧默认 keyframe（下面第 3 步），hinge 是更早的逐帧翅根，仅作对照。
+  - 沙箱 21 段合成 dev（16000 fps）中位数，相对旧默认 points/anchor/keyframe：roll 8.57 → 5.22，pitch 9.25 → 1.00，x_body 9.80 → 3.22。**这不是下面 3 段 LOW/MID/HIGH 的数字，两套不要混看。**局限：yaw 中位数反而差约 +0.6°；roll 离 ybody Oracle 上限 2.6° 还差约 2.6°；Mov219、Mov275 两段的左右翅 θ 不对称使翅根连线整段偏移。
+- 步骤（下面第 1、3 步描述的是旧默认 `points/anchor`、`keyframe`，仍可用选项选；旧方法 `diag`（对角线弦向）/`hinge`（逐帧翅根 roll）保留作对照）：
   1. 体长轴 x_body（`body_axis.py`）：先找锚点帧（两翅展开、体点云细长），再用上一帧的轴作引导逐帧取体点云的头/尾端点质心，最后用锚点校验并整段翻转。
   2. 翅平板（`wing_plate.py`）：每只翅用高斯的完整协方差，取 3σ 连通的最大块，按"中心离平面距离 + 沿法向 2σ 厚度"投票出平板（拒掉漂浮块和贴附的厚团）；法向 = 平板内点 2σ 椭球并集的最小主轴，翅展 = 连通块 3σ 并集的主轴（投影到平板平面）。
   3. roll（`run.py`）：每个拍动周期取一帧关键帧（两翅展夹角最大、两翅平板内点质量 ≥ 0.4），在关键帧上 y_body = span_L − span_R；对关键帧 roll 拟合 GCV 平滑样条（对应 MATLAB `calcBodyRoll.m`）。段首段尾 ±round(36 × fps / 16000) 帧（segment 累积窗口不完整、身体标签不可靠）不当关键帧。拍动周期由两翅展夹角序列的自相关估计。
@@ -140,8 +145,8 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
   7. φ/θ/η 在**平滑后的体坐标系**里计算（逐帧体坐标系下的值保留为 `*_rawbody`）。φ、η 以整段圆均值为中心表示（不在 ±180° 处折回，切口远离数据，也不会像逐帧 unwrap 那样累积整圈漂移）。
   角度约定与 JEB 外壳法（`hullAna_class.bodyAngles/wingAngles`）相同，用 JEB 自己的向量逐帧核对过（9 个角度差 0.000°）：φ 的侧向参考是 x_sp × n_sp，前拍极限附近 ≈ 0°、后拍极限附近 ≈ 180°，左右翅相同；拍动平面法向 = x_body 绕 y_body 转 −45°，朝下时改转 +45°。
   8. 翅角平滑（`smooth.py`，移植 MATLAB `smoothWingAngles.m`，窗口按 fps 换算）：`wing_masked` 帧（segment 低置信即两翅粘连，或平板内点质量 < 0.4）和段首段尾帧当作缺失，PCHIP 补；另加 φ 自身 Hampel；η 判反段（与迭代参考相差 > 90°）只在计算平滑曲线时翻转 180°，原始 η 和弦向量不改 → `phi/theta/eta_{L,R}_smooth`。
-- `angles.csv` 每帧一行：`frame_id, yaw, pitch, roll, phi/theta/eta_{L,R}, sp_normal_*, chord_conf_L/R, span_L/R_*, chord_L/R_*, status`，plate 时另有 `plate_flat/mass/n_{L,R}, roll_keyframe, segment_low_conf, wing_swapped, wing_masked_{L,R}`，以及 `yaw/pitch/roll_smooth, *_rawbody, phi/theta/eta_{L,R}_smooth, eta_flipfix_{L,R}`。角度单位为度；失败帧为 NaN，原因写在 `status`。向量列写回输入点云的坐标系。
-- 合成数据（LOW/MID/HIGH 各 1 段，排除段首段尾，扣除常数偏差后的 RMSE，2026-10-27；注意这 3 段的重建用渲染器给的 GT 表面点作 `init_points.ply`，数字偏乐观，以 eval/synth 的新评测为准）：身体 yaw 1.7–2.7°、pitch 0.8–1.0°、roll 3.8–8.4°；翅（平滑后）φ 6.5–10.4°、θ 10.5–13.5°、η 9.6–12.5°。改动前（不 clean、对角线法、原始值）分别约为 yaw 11–32°、φ 20–41°、θ 17–22°、η 63–111°。θ 是目前最大的缺口。
+- `angles.csv` 每帧一行：`frame_id, yaw, pitch, roll, phi/theta/eta_{L,R}, sp_normal_*, chord_conf_L/R, span_L/R_*, chord_L/R_*, status`，plate 时另有 `plate_flat/mass/n_{L,R}, roll_keyframe, segment_low_conf, wing_swapped, wing_masked_{L,R}`，以及 `body_vol_fallback, body_vol_n`（`--body-method volume`）、`hinge_{L,R}_{x,y,z}, body_cm_{x,y,z}, roll_hinge_raw`（`--roll hinge_near_med`，翅根/体质心位置写回输入坐标系），以及 `yaw/pitch/roll_smooth, *_rawbody, phi/theta/eta_{L,R}_smooth, eta_flipfix_{L,R}`。角度单位为度；失败帧为 NaN，原因写在 `status`。向量列写回输入点云的坐标系。
+- 合成数据（LOW/MID/HIGH 各 1 段，排除段首段尾，扣除常数偏差后的 RMSE，2026-10-27，旧默认 points/anchor/keyframe；注意这 3 段的重建用渲染器给的 GT 表面点作 `init_points.ply`，数字偏乐观，以 eval/synth 的新评测为准）：身体 yaw 1.7–2.7°、pitch 0.8–1.0°、roll 3.8–8.4°；翅（平滑后）φ 6.5–10.4°、θ 10.5–13.5°、η 9.6–12.5°。改动前（不 clean、对角线法、原始值）分别约为 yaw 11–32°、φ 20–41°、θ 17–22°、η 63–111°。θ 是目前最大的缺口。
 - 已知问题：真实数据里两翅粘连（segment 低置信）占 10–19% 的帧，换向处会出现 10–16 帧的屏蔽缺口，缺口旁若恰有离群帧会把平滑曲线拉出过冲（如 009 的 1100–1120 帧）。
 
 ---
