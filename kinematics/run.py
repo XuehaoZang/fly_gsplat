@@ -581,9 +581,8 @@ def main() -> None:
     ap.add_argument("--out-name", default="angles.csv")
     ap.add_argument("--body-method", default="volume", choices=("points", "volume"),
                     help="x_body 的体点：volume = 高斯铺成的实心体素（默认，见文件头）；points = 高斯中心（旧默认）")
-    ap.add_argument("--head-sign", default="piece_up", choices=("anchor", "piece_up", "piece_hinge"),
-                    help="x_body 头尾符号：piece_up = 每个链段按 Σsin(pitch) 定号（默认）；anchor = 锚点校验（旧默认）；"
-                         "piece_hinge = 链段近水平（|median pitch|<10°）时改用翅根在体质心头侧定号")
+    ap.add_argument("--head-sign", default="piece_up", choices=("anchor", "piece_up"),
+                    help="x_body 头尾符号：piece_up = 每个链段按 Σsin(pitch) 定号（默认）；anchor = 锚点校验（旧默认）")
     args = ap.parse_args()
 
     paths = discover_frames(args.run / args.param_set)
