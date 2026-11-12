@@ -13,7 +13,8 @@
 输出：<recon_dir>/kinematics/<out-name>，每帧一行（列见 io.OUTPUT_COLUMNS、PLATE_COLUMNS 和下面的派生列）。
      有任一部分失败的帧，对应列为 NaN，原因写在 status 列；成功的帧 status 为 "ok"。
 
-方法（默认 --wing-method plate --roll keyframe；diag / hinge 是旧方法，保留作对照）：
+方法（默认 --wing-method plate --body-method volume --head-sign piece_up --roll hinge_near_med，T2 结束时改定，2026-11-12；
+下面 1–2 描述的是旧默认 points / anchor / keyframe，仍可用选项选；diag / hinge 是旧方法，保留作对照）：
 1. 翅平面（plate，wing_plate.py）：每只翅取 3σ 连通的最大块，按"中心距离 + 沿法向厚度"投票出平板，
    法向 = 平板 2σ 椭球并集的最小主轴，翅展 = 连通块 3σ 并集的主轴（投影到平板平面）。
 2. 体坐标系：x_body 由 body_axis.sequence_x_body 给出；roll 只在关键帧上求（每个拍动周期取两翅展夹角最大、
@@ -31,11 +32,11 @@
 --body-method volume（body_volume.py）：sequence_x_body 的体点换成 body 高斯铺成的实心体素（30 µm 格，
 密度 Σα·exp(−½d_M²) ≥ 0.2，26 连通最大块，不做开运算）的体素中心；roll / y_body、翅、平滑不变。
 体素数 < MIN_BODY_POINTS 或占据为空的帧退回原 body 点。追加列 body_vol_fallback（bool）、body_vol_n（体素数）；
-默认 points 时不加这两列、结果与旧版逐位相同。
+--body-method points 时不加这两列、结果与旧版逐位相同。
 
 --roll hinge_near_med（hinge.py + hinge_roll）：y_body = 左右翅根连线，翅根取自平板最大连通块里离体轴最近的 10%
 高斯，只用段内窗口完整、两翅内点质量 >= KEY_MIN_MASS 的帧；对逐帧 roll 取 1 个拍动周期的滑动圆中位数；缺失帧展开后线性插值，所以 yaw/pitch 与 keyframe 逐位相同。
-追加列 HINGE_COLUMNS；默认 keyframe 时不加。
+追加列 HINGE_COLUMNS；--roll keyframe 时不加。
 
 --body-axes（只供评分器的体轴 Oracle 用，方法本身不用）：CSV，列 frame_id 加 x_body_{x,y,z} 和/或 y_body_{x,y,z}
 （输入点云坐标系）。给了 x_body 就替换第 2 步 sequence_x_body 的结果；给了 y_body 就由它（投影到 x_body 的垂面）
@@ -495,11 +496,11 @@ def load_body_axes(path: Path, to_lab: np.ndarray) -> tuple[dict[int, np.ndarray
 
 
 def compute_angles(
-    frames: dict[int, FrameParts], fps: float, wing_method: str = "plate", roll_method: str = "keyframe",
+    frames: dict[int, FrameParts], fps: float, wing_method: str = "plate", roll_method: str = "hinge_near_med",
     span_source: str = "comp3",
     body_axes: tuple[dict[int, np.ndarray], dict[int, np.ndarray]] | None = None,
-    body_method: str = "points",
-    head_sign: str = "anchor",
+    body_method: str = "volume",
+    head_sign: str = "piece_up",
 ) -> pd.DataFrame:
     """frame_id -> FrameParts（必须是一段连续帧）-> 每帧一行的角度表（含平滑后的身体角度列）。"""
     if (roll_method == "keyframe" or roll_method in HINGE_ROLL_METHODS) and wing_method != "plate":
@@ -601,15 +602,15 @@ def main() -> None:
     ap.add_argument("--fps", type=float, required=True, help="拍摄帧率：真实 4 相机 16000，合成数据 5000")
     ap.add_argument("--param-set", default="ratio3_sh0_dense")
     ap.add_argument("--wing-method", default="plate", choices=("plate", "diag"), help="diag：旧的对角线法（对照）")
-    ap.add_argument("--roll", default="keyframe", choices=("keyframe", "hinge") + HINGE_ROLL_METHODS,
-                    help="hinge：旧的逐帧翅根 roll（对照）；hinge_near_med：平板连通块里离体轴最近的 10%% 高斯作翅根，"
+    ap.add_argument("--roll", default="hinge_near_med", choices=("keyframe", "hinge") + HINGE_ROLL_METHODS,
+                    help="默认 hinge_near_med：平板连通块里离体轴最近的 10%% 高斯作翅根，"
                          "翅根连线逐帧 roll 再取 1 个拍动周期的滑动圆中位数，缺失帧插值（见 hinge_roll）")
     ap.add_argument("--out-name", default="angles.csv")
     ap.add_argument("--body-axes", type=Path, help="评分器体轴 Oracle 用：外部 x_body / y_body（见文件头）")
-    ap.add_argument("--body-method", default="points", choices=("points", "volume"),
-                    help="x_body 的体点：points = 高斯中心（默认）；volume = 高斯铺成的实心体素（见文件头）")
-    ap.add_argument("--head-sign", default="anchor", choices=("anchor", "piece_up", "piece_hinge"),
-                    help="x_body 头尾符号：anchor = 锚点校验（默认）；piece_up = 每个链段按 Σsin(pitch) 定号；"
+    ap.add_argument("--body-method", default="volume", choices=("points", "volume"),
+                    help="x_body 的体点：volume = 高斯铺成的实心体素（默认，见文件头）；points = 高斯中心（旧默认）")
+    ap.add_argument("--head-sign", default="piece_up", choices=("anchor", "piece_up", "piece_hinge"),
+                    help="x_body 头尾符号：piece_up = 每个链段按 Σsin(pitch) 定号（默认）；anchor = 锚点校验（旧默认）；"
                          "piece_hinge = 链段近水平（|median pitch|<10°）时改用翅根在体质心头侧定号")
     args = ap.parse_args()
 
