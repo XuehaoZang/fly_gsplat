@@ -2,11 +2,14 @@
 
     python -m kinematics.run --run <recon_dir> --up=-z --fps 16000 [--param-set ratio3_sh0_dense]
         [--wing-method {plate,diag}] [--roll {keyframe,hinge}] [--out-name angles.csv]
-        [--body-method {points,volume}]
+        [--body-method {points,volume}] [--wing-qc {off,strict}]
 
 --up：输入点云坐标系里哪个方向朝上（必填）。真实 4 相机（easyWand 标定）是 -z，合成数据是 +z。
 计算前先转到 +z 朝上的实验室坐标系；头的方向默认取朝上的一端（锚点帧和链重启时），见 body_axis.py。
 --fps：拍摄帧率（必填，真实 4 相机 16000，合成数据 5000）。用于平滑的截止频率/窗口，以及换算 segment 的累积窗口。
+
+--wing-qc strict（wing_qc.py）：翅角平滑前把 θ / η 的坏帧置空（逐帧证据 ∧ 局部谐波残差大），只改 θ/η 的 *_smooth 和 eta_flipfix，
+φ、体角不变；追加 qc_* 列。off = 不做。
 
 输入：<recon_dir>/<param_set>/f####/<method>/<时间戳>/gaussian_features_f####_labeled.csv
      plate 方法另读同目录的 splat.ply + dataparser_transforms.json（每个高斯的完整协方差，逐行对应 CSV）。
@@ -476,6 +479,7 @@ def compute_angles(
     span_source: str = "comp3",
     body_method: str = "volume",
     head_sign: str = "piece_up",
+    wing_qc: str = "off",
 ) -> pd.DataFrame:
     """frame_id -> FrameParts（必须是一段连续帧）-> 每帧一行的角度表（含平滑后的身体角度列）。"""
     if (roll_method == "keyframe" or roll_method in HINGE_ROLL_METHODS) and wing_method != "plate":
@@ -499,30 +503,21 @@ def compute_angles(
     for s in ("L", "R"):
         for a in ("phi", "eta"):  # 原始 φ/η 也用与平滑列相同的连续表示
             df[f"{a}_{s}"] = unwrap_centered(df[f"{a}_{s}"].to_numpy())
-        ignore = ~trusted
-        if f"wing_masked_{s}" in df:
-            ignore = ignore | df[f"wing_masked_{s}"].astype(bool).to_numpy()
-        res = smooth_wing_angles(df[f"phi_{s}"].to_numpy(), df[f"theta_{s}"].to_numpy(), df[f"eta_{s}"].to_numpy(),
-                                 fps, ignore)
-        # 弦向符号判反段：参考曲线迭代求（每轮把偏离参考 > ETA_REF_OUTLIER_DEG 的点当缺失、重新平滑，避免判反段
-        # 本身把参考拉偏），原始 η 与参考相差 > ETA_FLIP_DEG 的帧翻转 180° 后再平滑一遍。只影响 *_smooth 列：
-        # 合成数据（5000 fps）上该判据会误翻快速转动的正确帧，所以不改写原始 η 和弦向量。
-        eta = df[f"eta_{s}"].to_numpy()
-        ref = res[2]
-        for _ in range(ETA_REF_ITERS):
-            out = ignore | ~np.isfinite(eta) | (np.abs(eta - ref) > ETA_REF_OUTLIER_DEG)
-            ref = smooth_wing_angles(df[f"phi_{s}"].to_numpy(), df[f"theta_{s}"].to_numpy(), eta, fps, out)[2]
-        diff = eta - ref
-        flip = np.isfinite(diff) & (np.abs(diff) > ETA_FLIP_DEG)
-        df[f"eta_flipfix_{s}"] = flip
-        if flip.any():  # 翻转只用于计算平滑曲线；原始 η 列和弦向量保持测量值
-            res = smooth_wing_angles(df[f"phi_{s}"].to_numpy(), df[f"theta_{s}"].to_numpy(),
-                                     np.where(flip, eta - 180.0 * np.sign(diff), eta), fps, ignore)
-        df[f"phi_{s}_smooth"], df[f"theta_{s}_smooth"], df[f"eta_{s}_smooth"] = res
+    qc, qc_cols = None, None
+    if wing_qc != "off":  # 平滑前的 θ/η 坏点门控（wing_qc.py）；需要平板列
+        if wing_method != "plate":
+            raise ValueError(f"--wing-qc {wing_qc} needs --wing-method plate")
+        from .wing_qc import compute_wing_qc  # wing_qc 要用本模块的 wingbeat_period，延迟导入避开循环
+        qc, qc_cols, period = compute_wing_qc(df, fps, trusted)
+        print(f"[wing_qc] {wing_qc}: period {period} frames, masks theta/eta (L+R) "
+              f"{int(sum(q['theta_mask'].sum() for q in qc.values()))}/{int(sum(q['eta_mask'].sum() for q in qc.values()))}")
+    smooth_wing_columns(df, fps, trusted, qc)
     if vol_diag is not None:  # 诊断列放在最后（只加列）
         df = df.merge(vol_diag, on="frame_id", how="left")
     if "hinge_diag" in extra:  # --roll hinge_*：翅根诊断列放在最后（只加列）
         df = df.merge(extra["hinge_diag"], on="frame_id", how="left")
+    if qc_cols is not None:  # --wing-qc：qc_* 列放在最后（只加列）
+        df = pd.concat([df, qc_cols], axis=1)
     return df
 
 
@@ -530,6 +525,45 @@ ETA_REF_ITERS = 3
 ETA_REF_OUTLIER_DEG = 60.0
 ETA_FLIP_DEG = 90.0
 """原始 η 与第一遍平滑相差超过该值的帧视为弦向符号判反（真实的 η 不会在一帧里偏离平滑趋势这么多）。"""
+
+
+def _smooth_wing_side(df: pd.DataFrame, s: str, fps: float, trusted: np.ndarray, q: dict | None):
+    """一侧翅：-> (eta_flipfix, (phi_smooth, theta_smooth, eta_smooth))。q = {"theta_mask","eta_mask"}（--wing-qc）或 None。"""
+    ignore = ~trusted
+    if f"wing_masked_{s}" in df:
+        ignore = ignore | df[f"wing_masked_{s}"].astype(bool).to_numpy()
+    kw = {} if q is None else {"theta_mask": q["theta_mask"], "eta_mask": q["eta_mask"]}
+    res = smooth_wing_angles(df[f"phi_{s}"].to_numpy(), df[f"theta_{s}"].to_numpy(), df[f"eta_{s}"].to_numpy(),
+                             fps, ignore, **kw)
+    # 弦向符号判反段：参考曲线迭代求（每轮把偏离参考 > ETA_REF_OUTLIER_DEG 的点当缺失、重新平滑，避免判反段
+    # 本身把参考拉偏），原始 η 与参考相差 > ETA_FLIP_DEG 的帧翻转 180° 后再平滑一遍。只影响 *_smooth 列：
+    # 合成数据（5000 fps）上该判据会误翻快速转动的正确帧，所以不改写原始 η 和弦向量。
+    eta = df[f"eta_{s}"].to_numpy()
+    ref = res[2]
+    ign_ref = ignore if q is None else ignore | q["eta_mask"]
+    for _ in range(ETA_REF_ITERS):
+        out = ign_ref | ~np.isfinite(eta) | (np.abs(eta - ref) > ETA_REF_OUTLIER_DEG)
+        ref = smooth_wing_angles(df[f"phi_{s}"].to_numpy(), df[f"theta_{s}"].to_numpy(), eta, fps, out, **kw)[2]
+    diff = eta - ref
+    flip = np.isfinite(diff) & (np.abs(diff) > ETA_FLIP_DEG)
+    if flip.any():  # 翻转只用于计算平滑曲线；原始 η 列和弦向量保持测量值
+        res = smooth_wing_angles(df[f"phi_{s}"].to_numpy(), df[f"theta_{s}"].to_numpy(),
+                                 np.where(flip, eta - 180.0 * np.sign(diff), eta), fps, ignore, **kw)
+    return flip, res
+
+
+def smooth_wing_columns(df: pd.DataFrame, fps: float, trusted: np.ndarray, qc: dict | None = None) -> None:
+    """原始 phi/theta/eta_{L,R}（已是 unwrap_centered 表示）-> eta_flipfix_{L,R}、{phi,theta,eta}_{L,R}_smooth（就地写 df）。
+    qc：--wing-qc 的 {side: {"theta_mask","eta_mask"}}（wing_qc.compute_wing_qc），None = 默认路径。
+    φ 平滑列永远来自默认路径（q=None）：QC 屏蔽 η 会改变判反 -> 改变 η 的 Hampel 离群点 -> 经交叉置空改变 φ，
+    所以 QC 路径只取 θ、η 和 eta_flipfix，φ 不从 QC 路径出来。"""
+    for s in ("L", "R"):
+        flip, res = _smooth_wing_side(df, s, fps, trusted, None)
+        if qc is not None:
+            flip, res_qc = _smooth_wing_side(df, s, fps, trusted, qc[s])
+            res = (res[0], res_qc[1], res_qc[2])
+        df[f"eta_flipfix_{s}"] = flip
+        df[f"phi_{s}_smooth"], df[f"theta_{s}_smooth"], df[f"eta_{s}_smooth"] = res
 
 
 RAW_FRAME_SUFFIX = "_rawbody"
@@ -583,6 +617,9 @@ def main() -> None:
                     help="x_body 的体点：volume = 高斯铺成的实心体素（默认，见文件头）；points = 高斯中心（旧默认）")
     ap.add_argument("--head-sign", default="piece_up", choices=("anchor", "piece_up"),
                     help="x_body 头尾符号：piece_up = 每个链段按 Σsin(pitch) 定号（默认）；anchor = 锚点校验（旧默认）")
+    ap.add_argument("--wing-qc", default="off", choices=("off", "strict"),
+                    help="平滑前的 θ/η 坏点门控（见 wing_qc.py）：strict = 逐帧证据 ∧ 局部谐波残差大的帧在平滑前置空，"
+                         "φ 不受影响；off = 不做")
     args = ap.parse_args()
 
     paths = discover_frames(args.run / args.param_set)
@@ -594,7 +631,7 @@ def main() -> None:
     frames = {fid: load_parts(p, to_lab, with_cov=with_cov) for fid, p in paths.items()}
 
     df = compute_angles(frames, args.fps, args.wing_method, args.roll,
-                        body_method=args.body_method, head_sign=args.head_sign)
+                        body_method=args.body_method, head_sign=args.head_sign, wing_qc=args.wing_qc)
     for vec in ("sp_normal", "span_L", "span_R", "chord_L", "chord_R"):  # 向量写回输入坐标系（to_lab 是自己的逆）
         cols = [f"{vec}_x", f"{vec}_y", f"{vec}_z"]
         df[cols] = df[cols].to_numpy() @ to_lab
@@ -602,7 +639,7 @@ def main() -> None:
         cols = [f"{pos}_x", f"{pos}_y", f"{pos}_z"]
         if set(cols) <= set(df.columns):
             df[cols] = df[cols].to_numpy() @ to_lab
-    out =args.run / "kinematics" / args.out_name
+    out = args.run / "kinematics" / args.out_name
     out.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out, index=False)
     print(f"[kinematics] status=ok {int((df['status'] == 'ok').sum())}/{len(df)} -> {out}")

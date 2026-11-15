@@ -170,9 +170,12 @@ def _sgolay(y: np.ndarray, window: int, polyorder: int) -> np.ndarray:
 
 
 def smooth_wing_angles(
-    phi: np.ndarray, theta: np.ndarray, eta: np.ndarray, fps: float, ignore: np.ndarray | None = None
+    phi: np.ndarray, theta: np.ndarray, eta: np.ndarray, fps: float, ignore: np.ndarray | None = None,
+    theta_mask: np.ndarray | None = None, eta_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """单只翅的 (phi_smooth, theta_smooth, eta_smooth)，单位度，连续（不折回，见模块说明）。"""
+    """单只翅的 (phi_smooth, theta_smooth, eta_smooth)，单位度，连续（不折回，见模块说明）。
+    theta/eta_mask（--wing-qc，wing_qc.py）：额外置空的帧，在 Hampel 离群判定之后、补空缺之前并入。
+    没有 phi_mask：φ 不接受 QC 屏蔽。两个 mask 都为 None 时与原行为逐位相同。"""
     phi = unwrap_centered(phi)
     theta = np.asarray(theta, dtype=float).copy()  # θ ∈ [−90°, 90°]，不会碰到折回切口
     eta = unwrap_centered(eta)
@@ -185,6 +188,10 @@ def smooth_wing_angles(
     phi[np.isnan(phi) | ign | theta_out | eta_out | phi_out] = np.nan
     theta[ign] = np.nan
     eta[ign | eta_out] = np.nan
+    if theta_mask is not None:
+        theta[np.asarray(theta_mask, dtype=bool)] = np.nan
+    if eta_mask is not None:
+        eta[np.asarray(eta_mask, dtype=bool)] = np.nan
 
     return (
         _sgolay(_spline_fill(phi), _scale_window(PHI_SGOLAY[0], fps), PHI_SGOLAY[1]),
