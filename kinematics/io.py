@@ -49,11 +49,11 @@ class Gaussians:
 
 @dataclass
 class FrameParts:
-    """一帧中 if_keep=1 的各部分点（米，(N,3)）。gauss 只在 load_parts(with_cov=True) 时给出。"""
+    """一帧中 if_keep=1 的各部分点（米，(N,3)）。gauss = 各部分的完整高斯。"""
     body: np.ndarray
     wing_L: np.ndarray
     wing_R: np.ndarray
-    gauss: dict[str, Gaussians] | None = None
+    gauss: dict[str, Gaussians]
     low_conf: bool = False
     """segment 的 confidence 列里有 low（两翅粘连、被强行切开）。"""
 
@@ -95,14 +95,14 @@ def load_covariances(csv_dir: Path, xyz_csv: np.ndarray) -> np.ndarray:
     return np.einsum("nik,nk,njk->nij", axes, scale**2, axes)
 
 
-def load_parts(csv_path: Path, to_lab: np.ndarray | None = None, with_cov: bool = False) -> FrameParts:
-    """读一帧的点并转到实验室坐标系（to_lab 为 None 时不转）。with_cov 时另外读出各部分的完整高斯。"""
-    cols = ("x", "y", "z", "part_label", "if_keep", "confidence") + (("opacity",) if with_cov else ())
+def load_parts(csv_path: Path, to_lab: np.ndarray | None = None) -> FrameParts:
+    """读一帧的点并转到实验室坐标系（to_lab 为 None 时不转），同时读出各部分的完整高斯（协方差来自同目录 splat.ply）。"""
+    cols = ("x", "y", "z", "part_label", "if_keep", "confidence", "opacity")
     df = pd.read_csv(csv_path, usecols=lambda c: c in cols)
     keep = df["if_keep"].astype(bool).to_numpy() if "if_keep" in df.columns else np.ones(len(df), bool)
     A = np.eye(3) if to_lab is None else to_lab
     xyz_all = df[["x", "y", "z"]].to_numpy(dtype=float)
-    cov_all = load_covariances(Path(csv_path).parent, xyz_all) if with_cov else None
+    cov_all = load_covariances(Path(csv_path).parent, xyz_all)
 
     def mask(label: str) -> np.ndarray:
         return keep & (df["part_label"] == label).to_numpy()
@@ -110,15 +110,13 @@ def load_parts(csv_path: Path, to_lab: np.ndarray | None = None, with_cov: bool 
     def xyz(label: str) -> np.ndarray:
         return xyz_all[mask(label)] @ A.T
 
-    gauss = None
-    if with_cov:
-        gauss = {
-            label: Gaussians(
-                xyz=xyz(label),
-                cov=A @ cov_all[mask(label)] @ A.T,
-                opacity=df.loc[mask(label), "opacity"].to_numpy(dtype=float),
-            )
-            for label in ("body", "wing_L", "wing_R")
-        }
+    gauss = {
+        label: Gaussians(
+            xyz=xyz(label),
+            cov=A @ cov_all[mask(label)] @ A.T,
+            opacity=df.loc[mask(label), "opacity"].to_numpy(dtype=float),
+        )
+        for label in ("body", "wing_L", "wing_R")
+    }
     low_conf = bool((df["confidence"] == "low").any()) if "confidence" in df.columns else False
     return FrameParts(body=xyz("body"), wing_L=xyz("wing_L"), wing_R=xyz("wing_R"), gauss=gauss, low_conf=low_conf)

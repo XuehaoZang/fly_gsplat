@@ -1,10 +1,10 @@
 """单帧体坐标系与身体角度 yaw / pitch / roll。
 
-x_body：体长轴（头向），通常由 body_axis.sequence_x_body 给出；缺失时退回本帧 PCA 主轴并令其朝上。
-y_body：右翅根 -> 左翅根，投影到垂直 x_body 的平面；也可以由调用方直接给出（如关键帧 roll 插值，见 y_body_from_roll）。
+x_body：体长轴（头向），由 body_axis.sequence_x_body 给出。
+y_body：右翅根 -> 左翅根，由调用方给出（run.hinge_roll 的 roll，见 y_body_from_roll），投影到垂直 x_body 的平面。
 z_body = x_body × y_body。
 n_sp：拍动平面法向，x_body 绕 y_body 转 -45°；朝下时改转 +45°（同 JEB）。
-翅根位置用"远端点 + 最大连通分量"求质心（far+CC）。
+远端点 + 最大连通分量求端点质心（far+CC，end_centroids）只给 body_axis 的头尾端点用；旧的逐帧 far+CC 翅根 roll 见 commit a9a0a6c。
 """
 from __future__ import annotations
 
@@ -89,15 +89,6 @@ def end_centroids(
     return _weighted_centroid(pos_xyz, pos_w), _weighted_centroid(neg_xyz, neg_w)
 
 
-def wing_hinge(wing_xyz: np.ndarray, body_cm: np.ndarray) -> np.ndarray:
-    """翅根：翅点云朝向身体质心一端的端点质心。"""
-    w = np.ones(wing_xyz.shape[0])
-    wing_cm = _weighted_centroid(wing_xyz, w)
-    guide_axis = geo.unit(np.asarray(body_cm, dtype=float) - wing_cm)
-    hinge_cm, _tip_cm = end_centroids(wing_xyz, wing_cm, guide_axis, w)
-    return hinge_cm
-
-
 def _calculate_roll(yaw_rad: float, pitch_rad: float, y_body: np.ndarray) -> float:
     """y_body 相对零滚转系 (e_y, e_z) 的有符号角（假定 up = +z）。"""
     cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
@@ -131,27 +122,10 @@ def stroke_plane_normal(x_body: np.ndarray, y_body: np.ndarray) -> np.ndarray:
     return n_sp
 
 
-def estimate_body_frame(
-    body_xyz: np.ndarray,
-    wingL_xyz: np.ndarray,
-    wingR_xyz: np.ndarray,
-    x_body: np.ndarray | None = None,
-    y_body: np.ndarray | None = None,
-) -> BodyFrame:
+def estimate_body_frame(body_xyz: np.ndarray, x_body: np.ndarray, y_body: np.ndarray) -> BodyFrame:
     body_cm = body_xyz.mean(axis=0)
-
-    if x_body is not None:
-        x_body = geo.unit(np.asarray(x_body, dtype=float))
-    else:
-        _, eigvecs, _ = geo.weighted_pca(body_xyz)
-        x_body = geo.orient_to_reference(eigvecs[:, -1], UP)
-
-    if y_body is None:
-        hinge_L = wing_hinge(wingL_xyz, body_cm)
-        hinge_R = wing_hinge(wingR_xyz, body_cm)
-        y_body = geo.project_onto_plane(hinge_L - hinge_R, x_body)
-    else:
-        y_body = geo.project_onto_plane(np.asarray(y_body, dtype=float), x_body)
+    x_body = geo.unit(np.asarray(x_body, dtype=float))
+    y_body = geo.project_onto_plane(np.asarray(y_body, dtype=float), x_body)
 
     z_body = np.cross(x_body, y_body)
     z_body = z_body / np.linalg.norm(z_body)

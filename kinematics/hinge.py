@@ -1,8 +1,8 @@
-"""翅根点（--roll hinge_near_med 用）。
+"""翅根点（run.hinge_roll 用）。
 
 在平板拟合的最大连通块（PlateFit.component）里取到"过体质心、沿 x_body 的直线"距离最小的 HINGE_NEAR_Q
 那部分高斯（至少 MIN_HINGE_GAUSS 个），按不透明度加权求质心；不依赖翅展方向。
-旧的 body.wing_hinge（far+CC 端点质心，--roll hinge）不变。
+旧的逐帧 far+CC 翅根（body.wing_hinge）见 commit a9a0a6c。
 """
 from __future__ import annotations
 

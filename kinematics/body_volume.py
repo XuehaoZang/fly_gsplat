@@ -1,4 +1,4 @@
-"""body 高斯 -> 实心身体体素（--body-method volume，只用于 body_axis.sequence_x_body 的输入点）。
+"""body 高斯 -> 实心身体体素（只用于 body_axis.sequence_x_body 的输入点）。
 
 每帧：
 1. 把 body 标签高斯铺到边长 VOXEL_UM 的全局体素格（体素中心在 k·h 上）：
@@ -6,7 +6,7 @@
 2. 占据 = D ≥ OCC_THRESHOLD；
 3. 26 连通最大连通块，返回其体素中心（米，(M,3)）。
 不做形态学开运算（round_03 用户裁决：固定为 R = 0 的行为）。
-体素数 < min_points 或占据为空时返回 None（调用方退回原 points 输入）。
+体素数 < min_points 或占据为空时返回 None（调用方退回原 body 点）。
 """
 from __future__ import annotations
 

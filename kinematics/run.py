@@ -1,45 +1,36 @@
 """第 5 步 kinematics：一段连续帧的 `_labeled.csv` -> angles.csv。
 
     python -m kinematics.run --run <recon_dir> --up=-z --fps 16000 [--param-set ratio3_sh0_dense]
-        [--wing-method {plate,diag}] [--roll {keyframe,hinge}] [--out-name angles.csv]
-        [--body-method {points,volume}] [--wing-qc {off,strict}]
+        [--out-name angles.csv] [--wing-qc {strict,off}]
 
 --up：输入点云坐标系里哪个方向朝上（必填）。真实 4 相机（easyWand 标定）是 -z，合成数据是 +z。
 计算前先转到 +z 朝上的实验室坐标系；头的方向默认取朝上的一端（锚点帧和链重启时），见 body_axis.py。
 --fps：拍摄帧率（必填，真实 4 相机 16000，合成数据 5000）。用于平滑的截止频率/窗口，以及换算 segment 的累积窗口。
-
---wing-qc strict（默认，wing_qc.py）：翅角平滑前把 θ / η 的坏帧置空（逐帧证据 ∧ 局部谐波残差大），只改 θ/η 的 *_smooth 和 eta_flipfix，
-φ、体角不变；追加 qc_* 列。off = 不做。
+--wing-qc strict（默认，wing_qc.py）：翅角平滑前把 θ / η 的坏帧置空（逐帧证据 ∧ 局部谐波残差大），只改 θ/η 的 *_smooth 和
+eta_flipfix，φ、体角不变；追加 qc_* 列。off = 不做。
 
 输入：<recon_dir>/<param_set>/f####/<method>/<时间戳>/gaussian_features_f####_labeled.csv
-     plate 方法另读同目录的 splat.ply + dataparser_transforms.json（每个高斯的完整协方差，逐行对应 CSV）。
+     另读同目录的 splat.ply + dataparser_transforms.json（每个高斯的完整协方差，逐行对应 CSV）。
 输出：<recon_dir>/kinematics/<out-name>，每帧一行（列见 io.OUTPUT_COLUMNS、PLATE_COLUMNS 和下面的派生列）。
      有任一部分失败的帧，对应列为 NaN，原因写在 status 列；成功的帧 status 为 "ok"。
 
-方法（默认 --wing-method plate --body-method volume --head-sign piece_up --roll hinge_near_med，T2 结束时改定，2026-11-12；
-下面 1–2 描述的是旧默认 points / anchor / keyframe，仍可用选项选；diag / hinge 是旧方法，保留作对照）：
-1. 翅平面（plate，wing_plate.py）：每只翅取 3σ 连通的最大块，按"中心距离 + 沿法向厚度"投票出平板，
+方法（旧方法 diag 对角线翅角、keyframe roll、points / anchor 体轴等见 git commit a9a0a6c）：
+1. 翅平面（wing_plate.py）：每只翅取 3σ 连通的最大块，按"中心距离 + 沿法向厚度"投票出平板，
    法向 = 平板 2σ 椭球并集的最小主轴，翅展 = 连通块 3σ 并集的主轴（投影到平板平面）。
-2. 体坐标系：x_body 由 body_axis.sequence_x_body 给出；roll 只在关键帧上求（每个拍动周期取两翅展夹角最大、
-   两翅平板内点质量 >= KEY_MIN_MASS 的一帧，y_body = span_L − span_R），对关键帧 roll 拟合 GCV 平滑样条
-   （对应 MATLAB calcBodyRoll.m 的 spaps）。segment 累积窗口不完整的段首段尾帧不当关键帧。
-3. 身体平滑：yaw/pitch/roll -> *_smooth（smooth.py，移植 MATLAB smoothBodyAngles.m），段首段尾帧不参与、取最近值。
-4. 左右翻转纠正：平滑体坐标系里左翅展指向右侧、右翅展指向左侧时交换两翅（wing_swapped）。
-5. 弦向：平板法向 × 翅展；符号 = 前缘朝运动方向 + 逐帧连续链（wing.resolve_chord_signs）。
-6. φ/θ/η 在平滑后的体坐标系里计算（逐帧体坐标系下的值保留为 *_rawbody）；φ、η 以整段圆均值为中心表示
+2. 体长轴 x_body（body_axis.sequence_x_body）：体点 = body 高斯铺成的实心体素（body_volume.py，30 µm 格，
+   密度 Σα·exp(−½d_M²) ≥ 0.2，26 连通最大块，不做开运算）的体素中心；体素数 < MIN_BODY_POINTS 或占据为空的帧退回原 body 点
+   （列 body_vol_fallback、body_vol_n）。逐帧用上一帧的轴引导取头尾端点质心；头尾符号 chain_up：每条引导链按 Σ sin(pitch) 定一次。
+3. roll（hinge_roll，hinge.py）：y_body = 左右翅根连线，翅根取自平板最大连通块里离体轴最近的 10% 高斯，只用段内窗口完整、
+   两翅内点质量 >= KEY_MIN_MASS 的帧；逐帧 roll 取 1 个拍动周期的滑动圆中位数，缺失帧展开后线性插值。
+   追加列 HINGE_COLUMNS（hinge_{L,R}_xyz、body_cm_xyz、roll_hinge_raw）。
+4. 身体平滑：yaw/pitch/roll -> *_smooth（smooth.py，移植 MATLAB smoothBodyAngles.m），段首段尾帧不参与、取最近值。
+5. 左右翻转纠正：平滑体坐标系里左翅展指向右侧、右翅展指向左侧时交换两翅（wing_swapped）。
+6. 弦向：平板法向 × 翅展；符号 = 前缘朝运动方向 + 逐帧连续链（wing.resolve_chord_signs）。
+7. φ/θ/η 在平滑后的体坐标系里计算（逐帧体坐标系下的值保留为 *_rawbody）；φ、η 以整段圆均值为中心表示
    （smooth.unwrap_centered，不在 ±180° 处折回）。
-7. 翅角平滑：phi/theta/eta_{L,R}_smooth（smooth.smooth_wing_angles，移植 MATLAB smoothWingAngles.m）。
+8. 翅角平滑：phi/theta/eta_{L,R}_smooth（smooth.smooth_wing_angles，移植 MATLAB smoothWingAngles.m）。
    wing_masked 帧（segment 低置信即两翅粘连，或平板内点质量低）和段首段尾帧当作缺失、由 PCHIP 补；
    η 判反段（与迭代参考相差 > 90°）只在计算平滑曲线时翻转 180°（eta_flipfix），原始 η 和弦向量不改。
-
---body-method volume（body_volume.py）：sequence_x_body 的体点换成 body 高斯铺成的实心体素（30 µm 格，
-密度 Σα·exp(−½d_M²) ≥ 0.2，26 连通最大块，不做开运算）的体素中心；roll / y_body、翅、平滑不变。
-体素数 < MIN_BODY_POINTS 或占据为空的帧退回原 body 点。追加列 body_vol_fallback（bool）、body_vol_n（体素数）；
---body-method points 时不加这两列、结果与旧版逐位相同。
-
---roll hinge_near_med（hinge.py + hinge_roll）：y_body = 左右翅根连线，翅根取自平板最大连通块里离体轴最近的 10%
-高斯，只用段内窗口完整、两翅内点质量 >= KEY_MIN_MASS 的帧；对逐帧 roll 取 1 个拍动周期的滑动圆中位数；缺失帧展开后线性插值，所以 yaw/pitch 与 keyframe 逐位相同。
-追加列 HINGE_COLUMNS；--roll keyframe 时不加。
 """
 from __future__ import annotations
 
@@ -48,7 +39,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.interpolate import make_smoothing_spline
 
 from utils import geometry as geo
 from .body import (
@@ -60,16 +50,16 @@ from .body_volume import body_voxels
 from .hinge import hinge_near
 from .io import DATA_TO_LAB, OUTPUT_COLUMNS, FrameParts, discover_frames, load_parts
 from .wing import (
-    eta_from_chord, estimate_chord, estimate_span, phi_theta, plate_chord_line, plate_span, resolve_chord_signs,
+    eta_from_chord, phi_theta, plate_chord_line, plate_span, resolve_chord_signs,
 )
 from .smooth import smooth_body_angles, smooth_wing_angles, unwrap_centered
 from .wing_plate import fit_wing_plate
 
 PLATE_COLUMNS = [
-    "plate_flat_L", "plate_flat_R", "plate_mass_L", "plate_mass_R", "plate_n_L", "plate_n_R", "roll_keyframe",
+    "plate_flat_L", "plate_flat_R", "plate_mass_L", "plate_mass_R", "plate_n_L", "plate_n_R",
     "segment_low_conf", "wing_swapped", "wing_masked_L", "wing_masked_R",
 ]
-"""--wing-method plate 时追加的诊断列：并集 λ3/λ2、内点质量占比、并集高斯数；roll_keyframe 标记关键帧；
+"""追加的诊断列：并集 λ3/λ2、内点质量占比、并集高斯数；
 segment_low_conf：segment 把粘连的两翅强行切开的帧；wing_swapped：本帧左右翅已交换（翻转纠正）；
 wing_masked_L/R：翅角平滑时当作缺失、由样条补的帧（segment_low_conf 或该翅平板内点质量 < KEY_MIN_MASS）。
 plate 时 chord_conf 是弦向所在连续链的运动证据一致度 |Σe|/Σ|e|（见 wing.resolve_chord_signs）。"""
@@ -96,7 +86,7 @@ def _plate_fits(frames: dict[int, FrameParts], span_source: str = "comp3") -> di
 
 
 KEY_MIN_MASS = 0.4
-"""关键帧候选要求两翅平板内点质量占比都不低于该值（更低的帧多是 segment 出错）。"""
+"""hinge_roll 的候选帧要求两翅平板内点质量占比都不低于该值；低于该值的翅 wing_masked（更低的帧多是 segment 出错）。"""
 
 
 def wingbeat_period(alpha: dict[int, float]) -> int:
@@ -115,10 +105,6 @@ def wingbeat_period(alpha: dict[int, float]) -> int:
     return lag
 
 
-MIN_SPLINE_KEYS = 5
-"""关键帧少于该数时退回分段线性插值（平滑样条需要至少 5 个点）。"""
-
-
 def full_window_frames(frame_ids: list[int], fps: float) -> set[int]:
     """segment 累积窗口完整的帧：fid ± half_window 内每一帧都在。"""
     hw = half_window_for_fps(fps)
@@ -126,74 +112,13 @@ def full_window_frames(frame_ids: list[int], fps: float) -> set[int]:
     return {f for f in frame_ids if all((f + d) in have for d in range(-hw, hw + 1))}
 
 
-def smooth_roll(keys: np.ndarray, vals_deg: np.ndarray, all_ids: np.ndarray) -> np.ndarray:
-    """展开后的关键帧 roll -> 每帧 roll（度，未折回）。GCV 平滑样条，首尾关键帧之外取端点值。"""
-    if keys.size < MIN_SPLINE_KEYS:
-        return np.interp(all_ids, keys, vals_deg)
-    spline = make_smoothing_spline(keys.astype(float), vals_deg)
-    return spline(np.clip(all_ids, keys[0], keys[-1]).astype(float))
-
-
-def keyframe_roll(
-    frames: dict[int, FrameParts],
-    x_body_table: dict[int, np.ndarray],
-    fits: dict[int, dict[str, object]],
-    spans: dict[str, dict[int, np.ndarray]],
-    fps: float,
-) -> tuple[dict[int, float], set[int], int]:
-    """每个拍动周期取两翅展夹角最大的一帧，y_body = span_L − span_R 求 roll，帧间分段线性插值。
-    返回 (frame_id -> roll 度, 关键帧集合, 周期帧数)。"""
-    alpha: dict[int, float] = {}
-    trusted = full_window_frames(sorted(frames), fps)
-    for fid in sorted(frames):
-        if fid not in trusted:
-            continue
-        if fid not in spans["wing_L"] or fid not in spans["wing_R"] or fid not in x_body_table:
-            continue
-        if min(fits[fid]["wing_L"].inlier_mass_frac, fits[fid]["wing_R"].inlier_mass_frac) < KEY_MIN_MASS:
-            continue
-        alpha[fid] = float(np.degrees(np.arccos(np.clip(np.dot(spans["wing_L"][fid], spans["wing_R"][fid]), -1, 1))))
-    if len(alpha) < 3:
-        return {}, set(), 0
-    period = wingbeat_period(alpha)
-
-    key_roll: dict[int, float] = {}
-    first = min(frames)
-    windows: dict[int, list[int]] = {}
-    for fid in alpha:
-        windows.setdefault((fid - first) // period, []).append(fid)
-    for members in windows.values():
-        fid = max(members, key=lambda f: alpha[f])
-        x_body = x_body_table[fid]
-        y_body = geo.project_onto_plane(spans["wing_L"][fid] - spans["wing_R"][fid], x_body)
-        if not np.all(np.isfinite(y_body)):
-            continue
-        yaw, pitch, _, _ = zero_roll_basis(x_body)
-        key_roll[fid] = float(np.degrees(_calculate_roll(yaw, pitch, y_body)))
-    if not key_roll:
-        return {}, set(), period
-    # 左右翻转的关键帧会让 span_L − span_R 反向（roll 差 180°）：与关键帧 roll 的圆中位数相差 > 90° 的翻回来
-    ref = np.degrees(np.angle(np.median(np.cos(np.radians(list(key_roll.values()))))
-                              + 1j * np.median(np.sin(np.radians(list(key_roll.values()))))))
-    for fid, v in key_roll.items():
-        if abs((v - ref + 180.0) % 360.0 - 180.0) > 90.0:
-            key_roll[fid] = (v + 360.0) % 360.0 - 180.0
-    keys = np.array(sorted(key_roll))
-    vals = np.degrees(np.unwrap(np.radians([key_roll[k] for k in keys])))
-    all_ids = np.array(sorted(frames))
-    interp = smooth_roll(keys, vals, all_ids)
-    return {int(f): float((r + 180.0) % 360.0 - 180.0) for f, r in zip(all_ids, interp)}, set(key_roll), period
-
-
-HINGE_ROLL_METHODS = ("hinge_near_med",)
-"""--roll 新取值：由翅根连线（hinge.py 的翅根点）逐帧求 roll，再取一个拍动周期的滑动圆中位数。"""
 HINGE_COLUMNS = [f"hinge_{s}_{c}" for s in "LR" for c in "xyz"] + [f"body_cm_{c}" for c in "xyz"] + ["roll_hinge_raw"]
-"""HINGE_ROLL_METHODS 时追加的诊断列（位置，米；写回输入坐标系）。hinge_L/R 用 segment 的左右标签（翻转纠正前），
+"""hinge_roll 追加的诊断列（位置，米；写回输入坐标系）。hinge_L/R 用 segment 的左右标签（翻转纠正前），
 即求 roll_hinge_raw 时用的那一对点。"""
 
 
 def _circ_median_deg(vals_deg) -> float:
-    """圆中位数：cos、sin 各取中位数再 atan2（与 keyframe_roll 的翻转参考同一定义）。"""
+    """圆中位数：cos、sin 各取中位数再 atan2。"""
     r = np.radians(np.asarray(vals_deg, dtype=float))
     return float(np.degrees(np.angle(np.median(np.cos(r)) + 1j * np.median(np.sin(r)))))
 
@@ -212,12 +137,9 @@ def hinge_roll(
     fits: dict[int, dict[str, object]],
     spans: dict[str, dict[int, np.ndarray]],
     fps: float,
-    method: str,
 ) -> tuple[dict[int, float], pd.DataFrame, int]:
-    """--roll hinge_near_med（见 HINGE_ROLL_METHODS）。
+    """y_body = 左右翅根连线（hinge.hinge_near）求逐帧 roll，再取 1 个拍动周期的滑动圆中位数。
     返回 (frame_id -> roll 度（每帧都有，缺失帧插值）, 诊断列 HINGE_COLUMNS（实验室坐标）, 周期帧数（无有效帧时 0）)。"""
-    if method not in HINGE_ROLL_METHODS:
-        raise ValueError(f"unknown hinge roll method {method}")
     frame_ids = sorted(frames)
     trusted = full_window_frames(frame_ids, fps)
     diag = []
@@ -233,7 +155,7 @@ def hinge_roll(
         hinges = {}
         for side, s in (("wing_L", "L"), ("wing_R", "R")):
             fit = fits[fid][side]
-            if isinstance(fit, str) or parts.gauss is None:
+            if isinstance(fit, str):
                 continue
             if body_cm is None or x_body is None or not np.all(np.isfinite(x_body)):
                 continue
@@ -256,14 +178,14 @@ def hinge_roll(
     diag_df = pd.DataFrame(diag, columns=["frame_id"] + HINGE_COLUMNS)
     if not roll_h:
         return {}, diag_df, 0
-    # 左右标签互换的帧 roll 差 180°：与整段圆中位数相差 > 90° 的翻回来（规则同 keyframe_roll）
+    # 左右标签互换的帧 roll 差 180°：与整段圆中位数相差 > 90° 的翻回来
     ref = _circ_median_deg(list(roll_h.values()))
     for fid, v in roll_h.items():
         if abs((v - ref + 180.0) % 360.0 - 180.0) > 90.0:
             roll_h[fid] = (v + 360.0) % 360.0 - 180.0
     diag_df["roll_hinge_raw"] = diag_df["frame_id"].map(roll_h).astype(float)
 
-    # 拍动周期：与关键帧法同一个函数、同一个两翅展夹角序列（trusted、两翅都有翅展、内点质量够）
+    # 拍动周期：两翅展夹角序列（trusted、两翅都有翅展、内点质量够）的自相关
     alpha: dict[int, float] = {}
     for fid in frame_ids:
         if fid not in trusted or fid not in spans["wing_L"] or fid not in spans["wing_R"] or fid not in x_body_table:
@@ -272,7 +194,7 @@ def hinge_roll(
             continue
         alpha[fid] = float(np.degrees(np.arccos(np.clip(np.dot(spans["wing_L"][fid], spans["wing_R"][fid]), -1, 1))))
     if len(alpha) < 3:
-        raise ValueError(f"{method}: fewer than 3 frames for wingbeat period")
+        raise ValueError("hinge: fewer than 3 frames for wingbeat period")
     period = wingbeat_period(alpha)
     half = period // 2  # 以本帧为中心、宽 1 个周期（周期为偶数时窗口 period+1 帧）
     keys = np.array(sorted(roll_h))
@@ -285,11 +207,11 @@ def hinge_roll(
 
 
 def volume_body_points(frames: dict[int, FrameParts]) -> tuple[dict[int, np.ndarray], pd.DataFrame]:
-    """--body-method volume：frame_id -> 体素中心（只含成功的帧），以及诊断列 body_vol_fallback / body_vol_n。"""
+    """frame_id -> 体素中心（只含成功的帧），以及诊断列 body_vol_fallback / body_vol_n。"""
     pts: dict[int, np.ndarray] = {}
     diag = []
     for fid in sorted(frames):
-        g = frames[fid].gauss["body"] if frames[fid].gauss is not None else None
+        g = frames[fid].gauss["body"]
         v = body_voxels(g, MIN_BODY_POINTS)
         if v is not None:
             pts[fid] = v
@@ -297,68 +219,14 @@ def volume_body_points(frames: dict[int, FrameParts]) -> tuple[dict[int, np.ndar
     return pts, pd.DataFrame(diag)
 
 
-def _compute_angles_diag(frames: dict[int, FrameParts],
-                         body_points: dict[int, np.ndarray] | None = None,
-                         head_sign: str = "anchor") -> pd.DataFrame:
-    x_body_table = sequence_x_body(frames, body_points, head_sign)
-    prev_chord: dict[str, np.ndarray | None] = {"wing_L": None, "wing_R": None}
-
-    rows = []
-    for fid in sorted(frames):
-        parts = frames[fid]
-        row = {c: np.nan for c in OUTPUT_COLUMNS}
-        row["frame_id"] = fid
-        rows.append(row)
-
-        too_few = [label for label in ("body", "wing_L", "wing_R") if len(getattr(parts, label)) < MIN_POINTS]
-        if too_few:
-            row["status"] = f"{too_few[0]}:too_few_points"
-            continue
-
-        try:
-            frame = estimate_body_frame(parts.body, parts.wing_L, parts.wing_R, x_body=x_body_table.get(fid))
-            if not _all_finite(frame.x_body, frame.y_body, frame.z_body, frame.n_sp,
-                               frame.yaw, frame.pitch, frame.roll):
-                raise ValueError("non-finite result (degenerate hinge/PCA geometry)")
-        except Exception as e:  # noqa: BLE001
-            row["status"] = f"body:{e}"
-            continue
-        row["yaw"], row["pitch"], row["roll"] = frame.yaw, frame.pitch, frame.roll
-        row["sp_normal_x"], row["sp_normal_y"], row["sp_normal_z"] = (float(v) for v in frame.n_sp)
-
-        wing_errors = []
-        for side, s in (("wing_L", "L"), ("wing_R", "R")):
-            wing_xyz = getattr(parts, side)
-            try:
-                span = estimate_span(wing_xyz, frame)
-                phi, theta = phi_theta(span, frame, side)
-                chord = estimate_chord(wing_xyz, frame, side, span, prev_chord[side])
-                if not _all_finite(phi, theta, chord.eta, chord.chord_conf, span):
-                    raise ValueError("non-finite result")
-            except Exception as e:  # noqa: BLE001
-                wing_errors.append(f"{side}:{e}")
-                continue
-            row[f"phi_{s}"], row[f"theta_{s}"], row[f"eta_{s}"] = phi, theta, chord.eta
-            row[f"chord_conf_{s}"] = chord.chord_conf
-            row[f"span_{s}_x"], row[f"span_{s}_y"], row[f"span_{s}_z"] = (float(v) for v in span)
-            row[f"chord_{s}_x"], row[f"chord_{s}_y"], row[f"chord_{s}_z"] = (float(v) for v in chord.chord)
-            prev_chord[side] = chord.chord.copy()
-
-        row["status"] = ";".join(wing_errors) if wing_errors else "ok"
-
-    return pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
-
-
 def _compute_angles_plate(
-    frames: dict[int, FrameParts], roll_method: str, span_source: str, fps: float,
-    body_points: dict[int, np.ndarray] | None = None,
-    head_sign: str = "anchor",
-    extra: dict | None = None,
+    frames: dict[int, FrameParts], span_source: str, fps: float,
+    body_points: dict[int, np.ndarray], extra: dict,
 ) -> pd.DataFrame:
     """平板法：先整段算翅展、体坐标系和未定号弦线，再整段定号弦向，最后算 η。
-    extra：HINGE_ROLL_METHODS 时写入 extra["hinge_diag"]（HINGE_COLUMNS 诊断表）。"""
+    extra：写入 extra["hinge_diag"]（HINGE_COLUMNS 诊断表）。"""
     frame_ids = sorted(frames)
-    x_body_table = sequence_x_body(frames, body_points, head_sign)
+    x_body_table = sequence_x_body(frames, body_points)
     fits = _plate_fits(frames, span_source)
 
     # 翅展只依赖平板和体质心，与 roll 无关，先整段算出
@@ -377,16 +245,10 @@ def _compute_angles_plate(
             except Exception as e:  # noqa: BLE001
                 span_err[(fid, side)] = str(e)
 
-    roll_table, key_frames, period = ({}, set(), 0)
-    if roll_method == "keyframe":
-        roll_table, key_frames, period = keyframe_roll(frames, x_body_table, fits, spans, fps)
-        print(f"[kinematics] wingbeat period {period} frames, {len(key_frames)} roll keyframes")
-    elif roll_method in HINGE_ROLL_METHODS:
-        roll_table, hinge_diag, period = hinge_roll(frames, x_body_table, fits, spans, fps, roll_method)
-        if extra is not None:
-            extra["hinge_diag"] = hinge_diag
-        n_raw = int(hinge_diag["roll_hinge_raw"].notna().sum())
-        print(f"[kinematics] {roll_method}: roll_hinge_raw {n_raw}/{len(frame_ids)} frames, period {period} frames")
+    roll_table, hinge_diag, period = hinge_roll(frames, x_body_table, fits, spans, fps)
+    extra["hinge_diag"] = hinge_diag
+    n_raw = int(hinge_diag["roll_hinge_raw"].notna().sum())
+    print(f"[kinematics] hinge: roll_hinge_raw {n_raw}/{len(frame_ids)} frames, period {period} frames")
 
     columns = OUTPUT_COLUMNS + PLATE_COLUMNS
     rows: dict[int, dict] = {}
@@ -397,22 +259,16 @@ def _compute_angles_plate(
         parts = frames[fid]
         row = {c: np.nan for c in columns}
         row["frame_id"] = fid
-        row["roll_keyframe"] = fid in key_frames
         rows[fid] = row
         row["segment_low_conf"] = parts.low_conf
         if len(parts.body) < MIN_POINTS:
             row["status"] = "body:too_few_points"
             continue
         try:
-            y_body = None
-            if roll_method == "keyframe" or roll_method in HINGE_ROLL_METHODS:
-                x_body = x_body_table.get(fid)
-                if fid not in roll_table or x_body is None:
-                    raise ValueError(f"no {'keyframe' if roll_method == 'keyframe' else 'hinge'} roll"
-                                     " / x_body for this frame")
-                y_body = y_body_from_roll(x_body, roll_table[fid])
-            frame = estimate_body_frame(parts.body, parts.wing_L, parts.wing_R,
-                                        x_body=x_body_table.get(fid), y_body=y_body)
+            x_body = x_body_table.get(fid)
+            if fid not in roll_table or x_body is None:
+                raise ValueError("no hinge roll / x_body for this frame")
+            frame = estimate_body_frame(parts.body, x_body, y_body_from_roll(x_body, roll_table[fid]))
             if not _all_finite(frame.x_body, frame.y_body, frame.z_body, frame.n_sp,
                                frame.yaw, frame.pitch, frame.roll):
                 raise ValueError("non-finite result (degenerate hinge/PCA geometry)")
@@ -475,27 +331,14 @@ def _compute_angles_plate(
 
 
 def compute_angles(
-    frames: dict[int, FrameParts], fps: float, wing_method: str = "plate", roll_method: str = "hinge_near_med",
-    span_source: str = "comp3",
-    body_method: str = "volume",
-    head_sign: str = "piece_up",
-    wing_qc: str = "strict",
+    frames: dict[int, FrameParts], fps: float, span_source: str = "comp3", wing_qc: str = "strict",
 ) -> pd.DataFrame:
     """frame_id -> FrameParts（必须是一段连续帧）-> 每帧一行的角度表（含平滑后的身体角度列）。"""
-    if (roll_method == "keyframe" or roll_method in HINGE_ROLL_METHODS) and wing_method != "plate":
-        raise ValueError(f"--roll {roll_method} needs --wing-method plate")
     extra: dict = {}
-    body_points, vol_diag = None, None
-    if body_method == "volume":
-        body_points, vol_diag = volume_body_points(frames)
-        print(f"[kinematics] body volume: fallback {int(vol_diag['body_vol_fallback'].sum())}"
-              f"/{len(vol_diag)} frames, median voxels {int(vol_diag['body_vol_n'].median())}")
-    elif body_method != "points":
-        raise ValueError(f"unknown body_method {body_method}")
-    if wing_method == "plate":
-        df = _compute_angles_plate(frames, roll_method, span_source, fps, body_points, head_sign, extra)
-    else:
-        df = _compute_angles_diag(frames, body_points, head_sign)
+    body_points, vol_diag = volume_body_points(frames)
+    print(f"[kinematics] body volume: fallback {int(vol_diag['body_vol_fallback'].sum())}"
+          f"/{len(vol_diag)} frames, median voxels {int(vol_diag['body_vol_n'].median())}")
+    df = _compute_angles_plate(frames, span_source, fps, body_points, extra)
     trusted = df["frame_id"].isin(full_window_frames(sorted(frames), fps)).to_numpy()
     df["yaw_smooth"], df["pitch_smooth"], df["roll_smooth"] = smooth_body_angles(
         df["yaw"].to_numpy(), df["pitch"].to_numpy(), df["roll"].to_numpy(), fps, trusted)
@@ -504,18 +347,14 @@ def compute_angles(
         for a in ("phi", "eta"):  # 原始 φ/η 也用与平滑列相同的连续表示
             df[f"{a}_{s}"] = unwrap_centered(df[f"{a}_{s}"].to_numpy())
     qc, qc_cols = None, None
-    if wing_qc != "off":  # 平滑前的 θ/η 坏点门控（wing_qc.py）；需要平板列
-        if wing_method != "plate":
-            raise ValueError(f"--wing-qc {wing_qc} needs --wing-method plate")
+    if wing_qc != "off":  # 平滑前的 θ/η 坏点门控（wing_qc.py）
         from .wing_qc import compute_wing_qc  # wing_qc 要用本模块的 wingbeat_period，延迟导入避开循环
         qc, qc_cols, period = compute_wing_qc(df, fps, trusted)
         print(f"[wing_qc] {wing_qc}: period {period} frames, masks theta/eta (L+R) "
               f"{int(sum(q['theta_mask'].sum() for q in qc.values()))}/{int(sum(q['eta_mask'].sum() for q in qc.values()))}")
     smooth_wing_columns(df, fps, trusted, qc)
-    if vol_diag is not None:  # 诊断列放在最后（只加列）
-        df = df.merge(vol_diag, on="frame_id", how="left")
-    if "hinge_diag" in extra:  # --roll hinge_*：翅根诊断列放在最后（只加列）
-        df = df.merge(extra["hinge_diag"], on="frame_id", how="left")
+    df = df.merge(vol_diag, on="frame_id", how="left")  # 诊断列放在最后（只加列）
+    df = df.merge(extra["hinge_diag"], on="frame_id", how="left")
     if qc_cols is not None:  # --wing-qc：qc_* 列放在最后（只加列）
         df = pd.concat([df, qc_cols], axis=1)
     return df
@@ -608,18 +447,10 @@ def main() -> None:
     ap.add_argument("--up", required=True, choices=sorted(DATA_TO_LAB), help="真实 4 相机 -z，合成数据 +z")
     ap.add_argument("--fps", type=float, required=True, help="拍摄帧率：真实 4 相机 16000，合成数据 5000")
     ap.add_argument("--param-set", default="ratio3_sh0_dense")
-    ap.add_argument("--wing-method", default="plate", choices=("plate", "diag"), help="diag：旧的对角线法（对照）")
-    ap.add_argument("--roll", default="hinge_near_med", choices=("keyframe", "hinge") + HINGE_ROLL_METHODS,
-                    help="默认 hinge_near_med：平板连通块里离体轴最近的 10%% 高斯作翅根，"
-                         "翅根连线逐帧 roll 再取 1 个拍动周期的滑动圆中位数，缺失帧插值（见 hinge_roll）")
     ap.add_argument("--out-name", default="angles.csv")
-    ap.add_argument("--body-method", default="volume", choices=("points", "volume"),
-                    help="x_body 的体点：volume = 高斯铺成的实心体素（默认，见文件头）；points = 高斯中心（旧默认）")
-    ap.add_argument("--head-sign", default="piece_up", choices=("anchor", "piece_up"),
-                    help="x_body 头尾符号：piece_up = 每个链段按 Σsin(pitch) 定号（默认）；anchor = 锚点校验（旧默认）")
-    ap.add_argument("--wing-qc", default=None, choices=("off", "strict"),
+    ap.add_argument("--wing-qc", default="strict", choices=("strict", "off"),
                     help="平滑前的 θ/η 坏点门控（见 wing_qc.py）：strict（默认）= 逐帧证据 ∧ 局部谐波残差大的帧在平滑前置空，"
-                         "φ 不受影响；off = 不做。不给时：plate 用 strict，diag（旧对照方法，没有平板列）用 off")
+                         "φ 不受影响；off = 不做")
     args = ap.parse_args()
 
     paths = discover_frames(args.run / args.param_set)
@@ -627,12 +458,9 @@ def main() -> None:
         raise SystemExit(f"no *_labeled.csv under {args.run / args.param_set}")
     print(f"[kinematics] {len(paths)} frames f{min(paths):04d}..f{max(paths):04d}")
     to_lab = DATA_TO_LAB[args.up]
-    with_cov = args.wing_method == "plate" or args.body_method == "volume"  # volume 要 body 高斯的协方差和不透明度
-    frames = {fid: load_parts(p, to_lab, with_cov=with_cov) for fid, p in paths.items()}
+    frames = {fid: load_parts(p, to_lab) for fid, p in paths.items()}
 
-    wing_qc = args.wing_qc or ("strict" if args.wing_method == "plate" else "off")
-    df = compute_angles(frames, args.fps, args.wing_method, args.roll,
-                        body_method=args.body_method, head_sign=args.head_sign, wing_qc=wing_qc)
+    df = compute_angles(frames, args.fps, wing_qc=args.wing_qc)
     for vec in ("sp_normal", "span_L", "span_R", "chord_L", "chord_R"):  # 向量写回输入坐标系（to_lab 是自己的逆）
         cols = [f"{vec}_x", f"{vec}_y", f"{vec}_z"]
         df[cols] = df[cols].to_numpy() @ to_lab
