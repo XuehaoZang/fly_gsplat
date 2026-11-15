@@ -45,11 +45,10 @@ def mask_distances(xyz: np.ndarray, frame_dir: Path) -> np.ndarray:
 
 
 def mark_silhouette(df: pd.DataFrame, frame_dir: Path) -> pd.DataFrame:
-    """在特征表后面加（或与已有的 if_keep 取与）if_keep 列。"""
+    """df 须已有 if_keep 列（run 传入全 True）；返回 if_keep 与轮廓清理取与后的副本。"""
     d = mask_distances(df[["x", "y", "z"]].to_numpy(dtype=float), frame_dir)
     white = df[["R", "G", "B"]].to_numpy(dtype=float).mean(axis=1) > WHITE_RGB_MEAN
     drop = (white & (d > 0).any(axis=1)) | ((d > MARGIN_PX).sum(axis=1) >= MIN_FAR_CAMS)
     out = df.copy()
-    prev = out["if_keep"].astype(bool).to_numpy() if "if_keep" in out.columns else np.ones(len(out), bool)
-    out["if_keep"] = prev & ~drop
+    out["if_keep"] = out["if_keep"].astype(bool).to_numpy() & ~drop
     return out
