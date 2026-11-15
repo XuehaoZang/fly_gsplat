@@ -10,16 +10,16 @@
 ```
 原始数据 ──► 1 dataset ──► 2 train ──► 3 gaussians ──► 4 segment ──► 5 kinematics ──► angles.csv
 (sparse.mat,   图像+相机+hull   splat.ply    物理单位高斯表    body/wing 标签     角度
- easyWand.mat)                              (默认不去 floater)
+ easyWand.mat)                              (轮廓清理，标 if_keep)
 ```
 
 | # | 模块 | 粒度 | 输入 | 输出 |
 |---|---|---|---|---|
 | 1 | `dataset/` | 逐帧 | `Camera{1-4}_sparse.mat`、`calibration_easyWandData.mat` | `f####/images/*.png`、`f####/transforms.json`、`f####/init_points.ply` |
 | 2 | `train/` | 逐帧（2 个 GPU 并行） | `f####/` | `splat.ply`、`dataparser_transforms.json` |
-| 3 | `gaussians/` | 逐帧 | `splat.ply` + `dataparser_transforms.json`（轮廓 clean 另读第 1 步的图像和 `transforms.json`） | `gaussian_features_f####.csv` 和 `_marked.csv`（多一列 `if_keep`，默认全保留） |
+| 3 | `gaussians/` | 逐帧 | `splat.ply` + `dataparser_transforms.json`，另读第 1 步的图像和 `transforms.json`（轮廓清理） | `gaussian_features_f####.csv` 和 `_marked.csv`（多一列 `if_keep`，默认全保留） |
 | 4 | `segment/` | **整段** | 一段连续帧的 `_marked.csv` | `gaussian_features_f####_labeled.csv` |
-| 5 | `kinematics/` | **整段** | 一段连续帧的 `_labeled.csv`（平板法另读同目录 `splat.ply`） | `kinematics/angles.csv` |
+| 5 | `kinematics/` | **整段** | 一段连续帧的 `_labeled.csv`（另读同目录 `splat.ply`） | `kinematics/angles.csv` |
 
 横跨各模块的部分：`eval/viz/`（任意阶段的输出都能直接查看）、`eval/`（合成数据 GT 打分，**尚未实现**）、`utils/`（公共函数：`camera.py` 相机换算、`geometry.py` 几何原语、`pointcloud.py` kNN 连通分量）。
 
@@ -45,7 +45,7 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 │
 ├─ 3 gaussians（写在同一个 <时间戳>/ 目录里）─────────────────────────────────────────────
 │      gaussian_features_f####.csv                         每个高斯一行，标定坐标系，米
-│      gaussian_features_f####_marked.csv                  + if_keep（默认全 True）
+│      gaussian_features_f####_marked.csv                  + if_keep（轮廓清理后）
 │
 ├─ 4 segment（同上目录）──────────────────────────────────────────────────────────────────
 │      gaussian_features_f####_labeled.csv                 + part_label ∈ {body, wing_L, wing_R}, confidence
@@ -64,9 +64,9 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 | 1b `dataset.make_transforms` | 标定 | `f####/transforms.json` | `--calib --out` | 逐帧（各帧相同） |
 | 1c `dataset.make_hull` | 图像 + `transforms.json` | `f####/init_points.ply` | `--data` | 逐帧 |
 | 2 `train.run` | 第 1 步的 `f####/` 全部三样 | `splat.ply` 等 | `--config`（配置里写 `frames`） | 逐帧，多 GPU |
-| 3 `gaussians.run` | `splat.ply` + `dataparser_transforms.json`；`--silhouette-clean` 时另读第 1 步的 `f####/images/` 和 `transforms.json` | `_features.csv`、`_marked.csv` | `--run`（clean 时加 `--silhouette-clean --data`） | 逐帧 |
+| 3 `gaussians.run` | `splat.ply` + `dataparser_transforms.json`；另读第 1 步的 `f####/images/` 和 `transforms.json`（轮廓清理） | `_features.csv`、`_marked.csv` | `--run --data` | 逐帧 |
 | 4 `segment.run` | 一段连续帧的 `_marked.csv`（≥20 帧，正常 ≥73 帧） | `_labeled.csv` | `--run --fps` | **整段** |
-| 5 `kinematics.run` | 一段连续帧的 `_labeled.csv`；平板法另读同目录 `splat.ply` + `dataparser_transforms.json` | `kinematics/angles.csv` | `--run --up --fps` | **整段** |
+| 5 `kinematics.run` | 一段连续帧的 `_labeled.csv` + 同目录 `splat.ply` + `dataparser_transforms.json` | `kinematics/angles.csv`（`--out-name` 可改名） | `--run --up --fps`（可选 `--wing-qc {strict,off}`，默认 strict） | **整段** |
 
 **贯穿各步的约定**
 
@@ -109,13 +109,12 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 
 ## 3. gaussians — 预处理点云
 
-- 入口 `gaussians/run.py`。输入：每帧最新时间戳目录下的 `splat.ply` + `dataparser_transforms.json`。输出：同目录下的 `gaussian_features_f####.csv` 和 `_marked.csv`（多一列 `if_keep`）。**默认不去 floater（if_keep 全为 True）**，因为去 floater 会删掉不少有用的点；加 `--remove-floaters` 才标记。
+- 入口 `gaussians/run.py`。输入：每帧最新时间戳目录下的 `splat.ply` + `dataparser_transforms.json`，以及 `--data`（第 1 步目录，每帧的 `images/` 和 `transforms.json`，必填）。输出：同目录下的 `gaussian_features_f####.csv` 和 `_marked.csv`（多一列 `if_keep`）。每次都做轮廓清理，不删点、只标 `if_keep`。旧的 floater 去除（`--remove-floaters`）见 git commit a9a0a6c。
 - `extract_features.py`：把高斯换算回标定坐标系（easyWand，真实数据里 −z 朝上）的物理单位（米），每个高斯一行，不删点：
   `x,y,z, dist_to_centroid, dist_to_principal_axis, R,G,B, color_oob, opacity, scale_phys_0..2, scale_ratio, linearity, planarity, sphericity, orientation_x/y/z, local_density`
   - 换算：nerfstudio 坐标 x_ns = s·(R x + t)。位置用 x = Rᵀ(x_ns/s − t)，方向向量用 v = Rᵀ v_ns，尺度用 exp(log_scale)/s。
   - `orientation_xyz` 是高斯最短轴的方向，已经转到实验室坐标系。**2026-10-20 之前盘上所有 CSV 的这一列都还在 nerfstudio 坐标系里，是错的**；其他列都正确。
-- `remove_floaters.py`（可选）：在 k=10 近邻图上做连通分量（只保留邻距不超过 75 分位数的边），所在分量不超过 10 个点的高斯记为 floater，结果写入 `if_keep` 列。
-- `silhouette_clean.py`（可选，`--silhouette-clean --data <第 1 步目录>`，推荐）：把每个高斯中心投影到 4 台相机的前景掩码（与 `make_hull` 同一掩码），去掉"白色（RGB 均值 > 0.8）且至少一台相机在掩码外"或"至少两台相机离掩码超过 2 px"的高斯，写入 `if_keep`（与 `--remove-floaters` 取与）。只要求多数相机一致：真实数据里常有一台相机看翅膀很淡（003 左翅约 24% 的高斯只落在 3 台相机的掩码里）。合成 LOW 上删 5.1% 的高斯，其中 99.5% 离 GT 表面 > 100 µm。
+- `silhouette_clean.py`：把每个高斯中心投影到 4 台相机的前景掩码（与 `make_hull` 同一掩码），去掉"白色（RGB 均值 > 0.8）且至少一台相机在掩码外"或"至少两台相机离掩码超过 2 px"的高斯，写入 `if_keep`。只要求多数相机一致：真实数据里常有一台相机看翅膀很淡（003 左翅约 24% 的高斯只落在 3 台相机的掩码里）。合成 LOW 上删 5.1% 的高斯，其中 99.5% 离 GT 表面 > 100 µm。
 - 后续步骤用 `x,y,z`、`if_keep`；第 5 步的平板法另按行号从同目录 `splat.ply` 读完整协方差（第 3 步逐行写、不删点，读时用中心坐标核对）。
 
 ## 4. segment — 基于运动的 3D 点分割
@@ -128,17 +127,14 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 
 ## 5. kinematics — 坐标系与角度
 
-- 入口 `kinematics/run.py`。输入：`<run>/<param_set>/` 下一段连续帧的 `_labeled.csv`（平板法另读同目录的 `splat.ply` + `dataparser_transforms.json`），`--up`（输入点云坐标系里哪个方向朝上）和 `--fps`（真实 4 相机 16000，合成 5000），都必填。输出：`<run>/kinematics/angles.csv`（`--out-name` 可改名）。
+- 入口 `kinematics/run.py`。输入：`<run>/<param_set>/` 下一段连续帧的 `_labeled.csv`（另读同目录的 `splat.ply` + `dataparser_transforms.json`），`--up`（输入点云坐标系里哪个方向朝上）和 `--fps`（真实 4 相机 16000，合成 5000），都必填。输出：`<run>/kinematics/angles.csv`（`--out-name` 可改名）。
 - 坐标系：**真实 4 相机的 easyWand 坐标系里 −z 朝上**（三台侧向相机的图像上方都指向 −z；翅根中点相对体轴的偏移也指向 −z），所以真实数据用 `--up=-z`（要带等号，否则 `-z` 会被当成选项）；合成数据的 GT 是 +z 朝上，用 `--up=+z`。计算前先转到 +z 朝上的实验室坐标系（−z 时绕 x 轴转 180°），角度都在这个坐标系里定义；头默认取朝上的一端。TODO：按体点云的质心分布判断头尾。
-- **默认**（2026-11-12，沙箱 T1/T2 验证后合入）：`--wing-method plate --body-method volume --head-sign piece_up --roll hinge_near_med`。
-  - `--body-method {points,volume}`：volume = x_body 的体点换成 body 高斯铺成的实心体素（30 µm 格，26 连通最大块）的体素中心；旧默认 points（高斯中心）。第 5 步耗时约 +25%。
-  - `--head-sign {anchor,piece_up}`：piece_up = 每个引导链段按 Σsin(pitch) 定头尾（修好近水平姿态的头尾翻转）；旧默认 anchor（锚点校验）。链内的 180° 翻转没有兜底。
-  - `--roll {keyframe,hinge,hinge_near_med}`：hinge_near_med = y_body 取左右翅根连线，翅根取平板最大连通块里离体轴最近 10% 高斯的不透明度加权质心，逐帧 roll 取 1 个拍动周期的滑动圆中位数；旧默认 keyframe（下面第 3 步），hinge 是更早的逐帧翅根，仅作对照。
-  - 沙箱 21 段合成 dev（16000 fps）中位数，相对旧默认 points/anchor/keyframe：roll 8.57 → 5.22，pitch 9.25 → 1.00，x_body 9.80 → 3.22。**这不是下面 3 段 LOW/MID/HIGH 的数字，两套不要混看。**局限：yaw 中位数反而差约 +0.6°；roll 离 ybody Oracle 上限 2.6° 还差约 2.6°；Mov219、Mov275 两段的左右翅 θ 不对称使翅根连线整段偏移。
-- 步骤（下面第 1、3 步描述的是旧默认 `points/anchor`、`keyframe`，仍可用选项选；旧方法 `diag`（对角线弦向）/`hinge`（逐帧翅根 roll）保留作对照）：
-  1. 体长轴 x_body（`body_axis.py`）：先找锚点帧（两翅展开、体点云细长），再用上一帧的轴作引导逐帧取体点云的头/尾端点质心，最后用锚点校验并整段翻转。
+- 方法只有一条路径（2026-11-15 精简）：平板翅角 + 体素体点 + chain_up 头尾 + hinge roll。旧方法（`--wing-method diag` 对角线翅角、`--roll keyframe` 关键帧 roll 及逐帧 far+CC 翅根 roll、`--body-method points`、`--head-sign anchor` 锚点校验）见 git commit a9a0a6c，不再保留代码。
+  - 沙箱 21 段合成 dev（16000 fps）中位数，相对旧方法 points/anchor/keyframe：roll 8.57 → 5.22，pitch 9.25 → 1.00，x_body 9.80 → 3.22。**这不是下面 3 段 LOW/MID/HIGH 的数字，两套不要混看。**局限：yaw 中位数反而差约 +0.6°；roll 离 ybody Oracle 上限 2.6° 还差约 2.6°；Mov219、Mov275 两段的左右翅 θ 不对称使翅根连线整段偏移。
+- 步骤：
+  1. 体长轴 x_body（`body_axis.py`、`body_volume.py`）：体点 = body 高斯铺成的实心体素（30 µm 格，密度 Σα·exp(−½d_M²) ≥ 0.2，26 连通最大块）的体素中心，体素不足的帧退回原 body 点（列 `body_vol_fallback`、`body_vol_n`）。先找锚点帧（两翅展开、体点云细长，只给重启的链当引导），再用上一帧的轴作引导逐帧取体点云的头/尾端点质心；头尾 **chain_up**：每条引导链按 Σ sin(pitch) 定一次头尾（修好近水平姿态的头尾翻转，链内的 180° 翻转没有兜底）。第 5 步耗时约 +25%。
   2. 翅平板（`wing_plate.py`）：每只翅用高斯的完整协方差，取 3σ 连通的最大块，按"中心离平面距离 + 沿法向 2σ 厚度"投票出平板（拒掉漂浮块和贴附的厚团）；法向 = 平板内点 2σ 椭球并集的最小主轴，翅展 = 连通块 3σ 并集的主轴（投影到平板平面）。
-  3. roll（`run.py`）：每个拍动周期取一帧关键帧（两翅展夹角最大、两翅平板内点质量 ≥ 0.4），在关键帧上 y_body = span_L − span_R；对关键帧 roll 拟合 GCV 平滑样条（对应 MATLAB `calcBodyRoll.m`）。段首段尾 ±round(36 × fps / 16000) 帧（segment 累积窗口不完整、身体标签不可靠）不当关键帧。拍动周期由两翅展夹角序列的自相关估计。
+  3. roll（`run.hinge_roll`，`hinge.py`）：y_body = 左右翅根连线，翅根取平板最大连通块里离体轴最近 10% 高斯的不透明度加权质心；只用段内窗口完整（段首段尾 ±round(36 × fps / 16000) 帧不用）、两翅平板内点质量 ≥ 0.4 的帧；逐帧 roll 取 1 个拍动周期（两翅展夹角序列的自相关）的滑动圆中位数，缺失帧展开后线性插值。写出翅根和体质心位置列 `hinge_*`、`roll_hinge_raw`。
   4. 身体平滑（`smooth.py`，移植 MATLAB `smoothBodyAngles.m`）：Hampel + 零相位 Butterworth（yaw/pitch 100 Hz，roll 200 Hz），段首段尾帧不参与、取最近值 → `yaw/pitch/roll_smooth`。拍动平面法向是 x_body 绕 y_body 转 −45°。
   5. 左右翻转纠正：平滑体坐标系里左翅展指向右侧且右翅展指向左侧时交换两翅（`wing_swapped`）。
   6. 弦向 = 平板法向 × 翅展；符号 = 前缘朝运动方向（翅展的帧间变化）+ 逐帧连续链（`wing.resolve_chord_signs`）。
@@ -151,8 +147,8 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
      - φ 不受 QC 影响：φ 平滑列永远来自默认路径，QC 路径只取 θ、η。谐波拟合固定 BLAS 单线程，屏蔽集合与 `OPENBLAS_NUM_THREADS` 等无关。
      - 为什么需要：η 的坏帧串（两翅贴近被标成一只翅、左右互换、翅展跳变，连续 5–15 帧）会在平滑后留下大鼓包。沙箱 21 段合成 dev（16000 fps）：η 中位数 6.89 / 6.30 → 6.35 / 6.03，均值 −0.67 / −0.43（ηL / ηR），θ 中位数 −0.17 / −0.02，φ、体角逐位不变；Oracle 输入上误屏蔽 0 帧；真实 10 段屏蔽率 0–1.2%。
      - **已知局限**：收益集中在少数段（Mov275、Mov334），11/21 段 η 逐位不变，η 离目标 2.1° 仍远（大头在重建层，不在第 5 步）；θ / η 的坏帧注入测试没做，全部 Oracle 下 0 屏蔽，所以检验不了快速翻转会不会被误杀；真实段的改动没有 GT 验证（215 个翻转峰里 8 个被压低 > 5°，其中 7 个是低侧凹坑被抬高，只能看图判断）。
-- `angles.csv` 每帧一行：`frame_id, yaw, pitch, roll, phi/theta/eta_{L,R}, sp_normal_*, chord_conf_L/R, span_L/R_*, chord_L/R_*, status`，plate 时另有 `plate_flat/mass/n_{L,R}, roll_keyframe, segment_low_conf, wing_swapped, wing_masked_{L,R}`，以及 `body_vol_fallback, body_vol_n`（`--body-method volume`）、`hinge_{L,R}_{x,y,z}, body_cm_{x,y,z}, roll_hinge_raw`（`--roll hinge_near_med`，翅根/体质心位置写回输入坐标系），以及 `yaw/pitch/roll_smooth, *_rawbody, phi/theta/eta_{L,R}_smooth, eta_flipfix_{L,R}`，`--wing-qc strict` 时最后再加 `qc_mask_{theta,eta}_{L,R}, qc_evid_{L,R}, qc_z_{theta,eta}_{L,R}, qc_r_{theta,eta}_{L,R}, qc_rev_{L,R}, qc_Tloc_{L,R}, qc_period`。角度单位为度；失败帧为 NaN，原因写在 `status`。向量列写回输入点云的坐标系。
-- 合成数据（LOW/MID/HIGH 各 1 段，排除段首段尾，扣除常数偏差后的 RMSE，2026-10-27，旧默认 points/anchor/keyframe；注意这 3 段的重建用渲染器给的 GT 表面点作 `init_points.ply`，数字偏乐观，以 eval/synth 的新评测为准）：身体 yaw 1.7–2.7°、pitch 0.8–1.0°、roll 3.8–8.4°；翅（平滑后）φ 6.5–10.4°、θ 10.5–13.5°、η 9.6–12.5°。改动前（不 clean、对角线法、原始值）分别约为 yaw 11–32°、φ 20–41°、θ 17–22°、η 63–111°。θ 是目前最大的缺口。
+- `angles.csv` 每帧一行：`frame_id, yaw, pitch, roll, phi/theta/eta_{L,R}, sp_normal_*, chord_conf_L/R, span_L/R_*, chord_L/R_*, status`，另有 `plate_flat/mass/n_{L,R}, segment_low_conf, wing_swapped, wing_masked_{L,R}`，以及 `body_vol_fallback, body_vol_n`、`hinge_{L,R}_{x,y,z}, body_cm_{x,y,z}, roll_hinge_raw`（翅根/体质心位置写回输入坐标系），以及 `yaw/pitch/roll_smooth, *_rawbody, phi/theta/eta_{L,R}_smooth, eta_flipfix_{L,R}`，`--wing-qc strict` 时最后再加 `qc_mask_{theta,eta}_{L,R}, qc_evid_{L,R}, qc_z_{theta,eta}_{L,R}, qc_r_{theta,eta}_{L,R}, qc_rev_{L,R}, qc_Tloc_{L,R}, qc_period`。角度单位为度；失败帧为 NaN，原因写在 `status`。向量列写回输入点云的坐标系。
+- 合成数据（LOW/MID/HIGH 各 1 段，排除段首段尾，扣除常数偏差后的 RMSE，2026-10-27，旧方法 points/anchor/keyframe（commit a9a0a6c）；注意这 3 段的重建用渲染器给的 GT 表面点作 `init_points.ply`，数字偏乐观，以 eval/synth 的新评测为准）：身体 yaw 1.7–2.7°、pitch 0.8–1.0°、roll 3.8–8.4°；翅（平滑后）φ 6.5–10.4°、θ 10.5–13.5°、η 9.6–12.5°。改动前（不 clean、对角线法、原始值）分别约为 yaw 11–32°、φ 20–41°、θ 17–22°、η 63–111°。θ 是目前最大的缺口。
 - 已知问题：真实数据里两翅粘连（segment 低置信）占 10–19% 的帧，换向处会出现 10–16 帧的屏蔽缺口，缺口旁若恰有离群帧会把平滑曲线拉出过冲（如 009 的 1100–1120 帧）。
 
 ---
@@ -171,7 +167,7 @@ python -m dataset.sparse_to_images  --sparse /mnt/x/<...>/Expr_009_mov_003 --cal
 python -m dataset.make_transforms   --calib <easyWand.mat> --out data/<run>
 python -m dataset.make_hull         --data data/<run> [--frames 425-905]
 python -m train.run                 --config train/configs/<run>.json
-python -m gaussians.run             --run <recon_dir> --silhouette-clean --data data/<run>
+python -m gaussians.run             --run <recon_dir> --data data/<run>
 python -m segment.run               --run <recon_dir> --fps 16000
 python -m kinematics.run            --run <recon_dir> --up=-z --fps 16000
 python -m eval.viz.export           --run <recon_dir> [<recon_dir> ...] --out outputs/viz
