@@ -23,6 +23,7 @@ import warnings
 import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
+from threadpoolctl import threadpool_limits
 
 from .run import wingbeat_period
 
@@ -141,6 +142,16 @@ def _robust_fit(Y: np.ndarray, V: np.ndarray, X: np.ndarray) -> tuple[np.ndarray
 
 
 def local_harmonic_residuals(
+    ang: dict[str, np.ndarray], ign: np.ndarray, period: int
+) -> dict[str, np.ndarray]:
+    """见 _local_harmonic_residuals。BLAS 固定单线程：批量 matmul / pinv 的求和顺序随 OPENBLAS/OMP 线程数变，
+    残差差约 1e-11，会让 z > 4、|r| > rmin、翻转期这几个阈值判据在边界帧上翻转（屏蔽帧集合随线程数变）。
+    单线程时求和顺序只由数据和 numpy/BLAS 构建决定，与线程环境变量无关。"""
+    with threadpool_limits(limits=1, user_api="blas"):
+        return _local_harmonic_residuals(ang, ign, period)
+
+
+def _local_harmonic_residuals(
     ang: dict[str, np.ndarray], ign: np.ndarray, period: int
 ) -> dict[str, np.ndarray]:
     """单只翅：每帧的残差 r、归一化残差 z（每个角）、翻转期 rev、T_loc。有效帧不足的帧全为 NaN / False。"""
