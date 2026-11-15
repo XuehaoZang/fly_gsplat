@@ -8,7 +8,7 @@
 计算前先转到 +z 朝上的实验室坐标系；头的方向默认取朝上的一端（锚点帧和链重启时），见 body_axis.py。
 --fps：拍摄帧率（必填，真实 4 相机 16000，合成数据 5000）。用于平滑的截止频率/窗口，以及换算 segment 的累积窗口。
 
---wing-qc strict（wing_qc.py）：翅角平滑前把 θ / η 的坏帧置空（逐帧证据 ∧ 局部谐波残差大），只改 θ/η 的 *_smooth 和 eta_flipfix，
+--wing-qc strict（默认，wing_qc.py）：翅角平滑前把 θ / η 的坏帧置空（逐帧证据 ∧ 局部谐波残差大），只改 θ/η 的 *_smooth 和 eta_flipfix，
 φ、体角不变；追加 qc_* 列。off = 不做。
 
 输入：<recon_dir>/<param_set>/f####/<method>/<时间戳>/gaussian_features_f####_labeled.csv
@@ -479,7 +479,7 @@ def compute_angles(
     span_source: str = "comp3",
     body_method: str = "volume",
     head_sign: str = "piece_up",
-    wing_qc: str = "off",
+    wing_qc: str = "strict",
 ) -> pd.DataFrame:
     """frame_id -> FrameParts（必须是一段连续帧）-> 每帧一行的角度表（含平滑后的身体角度列）。"""
     if (roll_method == "keyframe" or roll_method in HINGE_ROLL_METHODS) and wing_method != "plate":
@@ -617,9 +617,9 @@ def main() -> None:
                     help="x_body 的体点：volume = 高斯铺成的实心体素（默认，见文件头）；points = 高斯中心（旧默认）")
     ap.add_argument("--head-sign", default="piece_up", choices=("anchor", "piece_up"),
                     help="x_body 头尾符号：piece_up = 每个链段按 Σsin(pitch) 定号（默认）；anchor = 锚点校验（旧默认）")
-    ap.add_argument("--wing-qc", default="off", choices=("off", "strict"),
-                    help="平滑前的 θ/η 坏点门控（见 wing_qc.py）：strict = 逐帧证据 ∧ 局部谐波残差大的帧在平滑前置空，"
-                         "φ 不受影响；off = 不做")
+    ap.add_argument("--wing-qc", default=None, choices=("off", "strict"),
+                    help="平滑前的 θ/η 坏点门控（见 wing_qc.py）：strict（默认）= 逐帧证据 ∧ 局部谐波残差大的帧在平滑前置空，"
+                         "φ 不受影响；off = 不做。不给时：plate 用 strict，diag（旧对照方法，没有平板列）用 off")
     args = ap.parse_args()
 
     paths = discover_frames(args.run / args.param_set)
@@ -630,8 +630,9 @@ def main() -> None:
     with_cov = args.wing_method == "plate" or args.body_method == "volume"  # volume 要 body 高斯的协方差和不透明度
     frames = {fid: load_parts(p, to_lab, with_cov=with_cov) for fid, p in paths.items()}
 
+    wing_qc = args.wing_qc or ("strict" if args.wing_method == "plate" else "off")
     df = compute_angles(frames, args.fps, args.wing_method, args.roll,
-                        body_method=args.body_method, head_sign=args.head_sign, wing_qc=args.wing_qc)
+                        body_method=args.body_method, head_sign=args.head_sign, wing_qc=wing_qc)
     for vec in ("sp_normal", "span_L", "span_R", "chord_L", "chord_R"):  # 向量写回输入坐标系（to_lab 是自己的逆）
         cols = [f"{vec}_x", f"{vec}_y", f"{vec}_z"]
         df[cols] = df[cols].to_numpy() @ to_lab
