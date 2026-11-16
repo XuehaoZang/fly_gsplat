@@ -1,17 +1,17 @@
 """第 1 步 dataset (0)：选帧窗口。
 
-    python -m dataset.select_window --sparse <单段目录或含多段的根目录> --out windows.csv [--only 5,14,15]
+    python -m dataset.select_window --sparse <单段目录或含多段的根目录> --out windows.csv --fps 16000 [--only 5,14,15]
 
-输入：单段 sparse 目录（含 Camera{c}*_sparse.mat），或根目录（递归找 Expr_*_mov_* 目录，批量）。
+输入：单段 sparse 目录（含 3 或 4 个 Camera{c}*_sparse.mat），或根目录（递归找 Expr_*_mov_* 目录，批量）。
 输出：每段一行 CSV：mov, n_frames, n_cams, cam{c}_runs, intersection_runs, frames_start, frames_end, status。
-      frames 含 start 不含 end（可直接作 sparse_to_images --frames / 训练配置 frames）；status = ok / no_signal。
+      3 相机时 cam4_runs 留空。frames 含 start 不含 end（可直接作 sparse_to_images --frames / 训练配置 frames）；status = ok / no_signal。
 
-算法（常数来自 ctrl_009 valid480 的旧实现，原样搬）：
+算法（常数来自 ctrl_009 valid480 的旧实现，是 16 kHz 下的值，按 fps/16000 缩放取整）：
   1. 每台相机取 /frames/indIm 里 ndim==2 的帧（非退化空数组）为有效帧，按连续性切 run；
-     每个 run 掐头尾各 MARGIN_FRAMES，长度 <= 2*MARGIN_FRAMES 的 run 作废。
+     每个 run 掐头尾各 margin，长度 <= 2*margin 的 run 作废。
   2. 各相机 trim 后的帧集合取交集；交集的最长连续段为信号段（不再二次 trim）。
-  3. 信号段长度 > MIN_SIGNAL_FRAMES 才有信号，否则 no_signal；
-     通过的从信号段居中取 TRAIN_FRAMES 帧：start = lo + (len - TRAIN_FRAMES)//2。
+  3. 信号段长度 > min_signal 才有信号，否则 no_signal；
+     通过的从信号段居中取 train 帧：start = lo + (len - train)//2。
 """
 from __future__ import annotations
 
@@ -21,9 +21,22 @@ from pathlib import Path
 
 import h5py
 
-MARGIN_FRAMES = 160       # 16 kHz 下约 10 ms：入画/出画过渡帧，有检测也不可靠
-MIN_SIGNAL_FRAMES = 480   # 信号段不超过这个长度就判无信号
-TRAIN_FRAMES = 480        # 每段统一训练的帧数
+MARGIN_16K = 160       # 约 10 ms：入画/出画过渡帧，有检测也不可靠
+MIN_SIGNAL_16K = 480   # 信号段不超过这个长度就判无信号
+TRAIN_16K = 480        # 每段统一训练的帧数
+
+
+def window_consts(fps: int) -> tuple[int, int, int]:
+    """(margin, min_signal, train)，16 kHz 值 × fps/16000 取整。"""
+    return tuple(round(v * fps / 16000) for v in (MARGIN_16K, MIN_SIGNAL_16K, TRAIN_16K))
+
+
+def _check_fps(sparse_file: Path, fps: int) -> None:
+    with h5py.File(sparse_file, "r") as sp:
+        if "metaData/frameRate" in sp:
+            fr = float(sp["metaData/frameRate"][()].ravel()[0])
+            if fr != fps:
+                raise SystemExit(f"{sparse_file}: metaData/frameRate={fr:g} != --fps {fps}")
 
 
 def _valid_frames(sparse_file: Path) -> tuple[list[int], int]:
@@ -42,23 +55,25 @@ def _runs(frames: list[int]) -> list[tuple[int, int]]:
     return out
 
 
-def _trim(runs: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    return [(lo + MARGIN_FRAMES, hi - MARGIN_FRAMES) for lo, hi in runs if hi - lo + 1 > 2 * MARGIN_FRAMES]
+def _trim(runs: list[tuple[int, int]], margin: int) -> list[tuple[int, int]]:
+    return [(lo + margin, hi - margin) for lo, hi in runs if hi - lo + 1 > 2 * margin]
 
 
 def _fmt(runs: list[tuple[int, int]]) -> str:
     return ";".join(f"{a}-{b}" for a, b in runs)
 
 
-def select_window(sparse_dir: Path) -> dict:
+def select_window(sparse_dir: Path, fps: int) -> dict:
+    margin, min_signal, train = window_consts(fps)
     files = sorted(Path(sparse_dir).glob("Camera*_sparse.mat"))
-    if len(files) != 4:
-        raise SystemExit(f"{sparse_dir}: expected 4 Camera*_sparse.mat, found {len(files)}")
+    if len(files) not in (3, 4):
+        raise SystemExit(f"{sparse_dir}: expected 3 or 4 Camera*_sparse.mat, found {len(files)}")
     cam_runs, sets, n_frames = [], [], set()
     for f in files:
+        _check_fps(f, fps)
         valid, n = _valid_frames(f)
         n_frames.add(n)
-        tr = _trim(_runs(valid))
+        tr = _trim(_runs(valid), margin)
         cam_runs.append(tr)
         sets.append({i for lo, hi in tr for i in range(lo, hi + 1)})
     inter = _runs(sorted(set.intersection(*sets)))
@@ -68,9 +83,9 @@ def select_window(sparse_dir: Path) -> dict:
            "n_cams": len(files), "intersection_runs": _fmt(inter)}
     for c, tr in enumerate(cam_runs, 1):
         row[f"cam{c}_runs"] = _fmt(tr)
-    if length > MIN_SIGNAL_FRAMES:
-        start = best[0] + (length - TRAIN_FRAMES) // 2
-        row.update(frames_start=start, frames_end=start + TRAIN_FRAMES, status="ok")
+    if length > min_signal:
+        start = best[0] + (length - train) // 2
+        row.update(frames_start=start, frames_end=start + train, status="ok")
     else:
         row.update(frames_start="", frames_end="", status="no_signal")
     return row
@@ -90,6 +105,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sparse", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--fps", required=True, type=int, help="帧率；窗口常数按 fps/16000 缩放，并与 sparse 的 metaData/frameRate 核对")
     ap.add_argument("--only", default="", help="逗号分隔的 mov 编号（按整数比较），只处理这些段")
     a = ap.parse_args()
     segs = find_segments(a.sparse)
@@ -101,11 +117,11 @@ def main() -> None:
     a.out.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     for s in segs:
-        r = select_window(s)
+        r = select_window(s, a.fps)
         rows.append(r)
         print(f"{s.name}: {r['status']} {r['frames_start']}-{r['frames_end']}", flush=True)
     with open(a.out, "w", newline="") as f:
-        w = csv.DictWriter(f, COLS)
+        w = csv.DictWriter(f, COLS, restval="")
         w.writeheader()
         w.writerows(rows)
     print(f"{sum(r['status'] == 'ok' for r in rows)}/{len(rows)} ok -> {a.out}")

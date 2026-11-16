@@ -86,12 +86,12 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 
 | 脚本 | 输入 | 输出 |
 |---|---|---|
-| `select_window.py` (0) | `--sparse <单段目录 或 含多段的 Sparse 根目录>`（根目录递归找 `Expr_*_mov_*`；可加 `--only 5,14` 限定段）、`--out windows.csv` | 每段一行 CSV：`mov, n_frames, n_cams, cam1..4_runs, intersection_runs, frames_start, frames_end, status`（`ok` / `no_signal`；frames 含 start 不含 end，可直接给 `--frames` 和训练配置） |
+| `select_window.py` (0) | `--sparse <单段目录 或 含多段的 Sparse 根目录> --fps`（根目录递归找 `Expr_*_mov_*`；可加 `--only 5,14` 限定段）、`--out windows.csv` | 每段一行 CSV（3 相机时 `cam4_runs` 留空）：`mov, n_frames, n_cams, cam1..4_runs, intersection_runs, frames_start, frames_end, status`（`ok` / `no_signal`；frames 含 start 不含 end，可直接给 `--frames` 和训练配置） |
 | `sparse_to_images.py` | `--sparse <dir>`（`Camera{c}*_sparse.mat`，按文件名排序对应相机 1..N）、`--calib`（取图像尺寸） | `f####/images/P{f}CAM{c}.png`（白底 255、整幅、PNG 无损） |
 | `make_transforms.py` | `--calib calibration_easyWandData.mat` | 每个含 `images/` 的帧目录写 `f####/transforms.json` |
 | `make_hull.py` | 图像 + `transforms.json` | `f####/init_points.ply`（可视外壳，作为训练初始化） |
 
-- `select_window` 的算法与常数：每台相机取 `indIm` 非退化的有效帧，按连续性切段，每段掐头尾各 `MARGIN_FRAMES=160`（≤320 的段作废）；4 台相机取交集，取最长连续段；长度 > `MIN_SIGNAL_FRAMES=480` 才算有信号，否则 `no_signal`；从该段居中取 `TRAIN_FRAMES=480` 帧。ctrl_009 的 16 段与 valid480 的 `sweep_meta.json` 窗口完全一致。
+- `select_window` 的算法与常数（下列数值是 16 kHz 的；按 `--fps/16000` 缩放取整，8 kHz 下为 80/240/240；与 sparse 的 `metaData/frameRate` 不一致就报错；支持 3 或 4 台相机）：每台相机取 `indIm` 非退化的有效帧，按连续性切段，每段掐头尾各 `MARGIN=160`（≤320 的段作废）；4 台相机取交集，取最长连续段；长度 > `MIN_SIGNAL=480` 才算有信号，否则 `no_signal`；从该段居中取 `TRAIN=480` 帧。ctrl_009 的 16 段与 valid480 的 `sweep_meta.json` 窗口完全一致。
 
 - 相机约定：EasyWand DLT → OpenCV（K, R_w2c, X0）→ OpenGL c2w（Y 朝上，Z 朝后），在 `utils/camera.py` 的 `CameraConfig`。世界坐标系就是 easyWand 标定坐标系（米；真实装置里 −z 朝上，见第 5 步）。
 - `transforms.json`：`camera_model="OPENCV"`；`frames[]` 里每个相机一项，字段为 `file_path, fl_x, fl_y, cx, cy, w, h, transform_matrix`；`ply_file_path="init_points.ply"`。各帧相机相同，只有图片名不同。
