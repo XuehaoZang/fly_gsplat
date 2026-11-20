@@ -1,0 +1,9 @@
+# data stays out of git: the renderer and the simulated flights come from branch synth-renderer (AGENTS.md 4.5),
+# rendered clips and data sets are regenerated
+synth/
+data/
+# run outputs and bookkeeping stay local; only the shipped reference model is tracked
+runs/*
+!runs/v28/
+STATE.json
+JOURNAL.md

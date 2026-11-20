@@ -1,0 +1,101 @@
+# Natural colour look for the renderer of branch synth-renderer (commit 260c7ca), file synth/synthfly/scene.py:
+# look="natural" (the fly model's own materials, lights scaled by light_scale), light_specular, world_lights.
+# Needed only for colour renders (scripts/render_rgb.py, the input of v28). Apply inside the synth/ folder:
+#     patch -p1 -d synth < scripts/synth_natural_look.patch
+--- a/synthfly/scene.py
++++ b/synthfly/scene.py
+@@ -41,10 +41,25 @@
+     membrane_alpha: float = 0.6
+     offsamples: int = 4
+     show_legs: bool = True
++    # "backlit": the silhouette look of the real rig (flat grey materials, no lights).
++    # "natural": the model's own materials (body, eyes, veins, translucent membrane) lit by the model's own
++    #            lights plus the camera headlight, white background; body_gray / membrane_alpha are ignored.
++    look: str = "backlit"
++    background: tuple[float, float, float] = (1.0, 1.0, 1.0)  # flat background colour (the backlight is white)
++    # natural look only: specular part of every light (None = the model file's values). 0 removes the white
++    # highlights, which are invisible against a white background when they fall on the pale wing membrane.
++    light_specular: float | None = None
++    # natural look only: factor on the ambient and diffuse part of every light. The model file sums to more
++    # than full exposure (pale surfaces facing the lights clip to white); < 1 keeps them inside the range.
++    light_scale: float = 1.0
++    # natural look only: False switches the model's own lights off and leaves the camera headlight. The model's
++    # lights keep a fixed direction in the world; the headlight belongs to the camera, so the shading then
++    # depends on the fly and the camera only (exactly what a joint rotation of fly + cameras preserves).
++    world_lights: bool = True
+ 
+ 
+ class FlyScene:
+-    """Compiled fly model with fixed cameras and the silhouette materials."""
++    """Compiled fly model with fixed cameras and the silhouette (or natural) materials."""
+ 
+     VISUAL_GROUP = 1
+     HIDDEN_GROUP = 2
+@@ -91,16 +106,26 @@
+         # backlit look: white sky, self-lit grey/black materials, translucent membrane, no lights
+         spec.add_texture(name="synth_white_sky", type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
+                          builtin=mujoco.mjtBuiltin.mjBUILTIN_FLAT,
+-                         rgb1=[1.0, 1.0, 1.0], rgb2=[1.0, 1.0, 1.0], width=32, height=32)
+-        g = float(np.clip(cfg.body_gray, 0.0, 1.0))
+-        for m in spec.materials:
+-            alpha = cfg.membrane_alpha if m.name == "membrane" else 1.0
+-            m.rgba = [g, g, g, float(alpha)]
+-            m.emission = 1.0  # colour = rgba, independent of lighting
+-            m.specular = 0.0
+-            m.shininess = 0.0
+-            m.reflectance = 0.0
+-        spec.visual.headlight.active = 0
++                         rgb1=[float(v) for v in cfg.background], rgb2=[float(v) for v in cfg.background],
++                         width=32, height=32)
++        if cfg.look not in ("backlit", "natural"):
++            raise ValueError(f"unknown look {cfg.look!r}")
++        if cfg.look == "backlit":
++            g = float(np.clip(cfg.body_gray, 0.0, 1.0))
++            for m in spec.materials:
++                alpha = cfg.membrane_alpha if m.name == "membrane" else 1.0
++                m.rgba = [g, g, g, float(alpha)]
++                m.emission = 1.0  # colour = rgba, independent of lighting
++                m.specular = 0.0
++                m.shininess = 0.0
++                m.reflectance = 0.0
++            spec.visual.headlight.active = 0
++        else:
++            spec.visual.headlight.active = 1  # the model file's own headlight values
++            if cfg.light_specular is not None:
++                spec.visual.headlight.specular = [float(cfg.light_specular)] * 3
++            spec.visual.headlight.ambient = [float(v) * cfg.light_scale for v in spec.visual.headlight.ambient]
++            spec.visual.headlight.diffuse = [float(v) * cfg.light_scale for v in spec.visual.headlight.diffuse]
+         spec.visual.quality.offsamples = int(cfg.offsamples)
+         spec.visual.quality.shadowsize = 0
+         gl = spec.visual.global_
+@@ -108,8 +133,16 @@
+         gl.offheight = max(int(gl.offheight), cfg.height)
+ 
+         model = spec.compile()
+-        model.light_active[:] = 0
+-        cam_pos = [c.pos_cm for c in cfg.calibrated] if cfg.calibrated else [np.asarray(c.pos) for c in cfg.cameras]
++        if cfg.look == "backlit":
++            model.light_active[:] = 0
++        else:
++            if cfg.light_specular is not None:
++                model.light_specular[:] = float(cfg.light_specular)
++            model.light_ambient[:] *= float(cfg.light_scale)
++            model.light_diffuse[:] *= float(cfg.light_scale)
++            if not cfg.world_lights:
++                model.light_active[:] = 0
++        cam_pos =[c.pos_cm for c in cfg.calibrated] if cfg.calibrated else [np.asarray(c.pos) for c in cfg.cameras]
+         far_cm = max(np.linalg.norm(np.asarray(p) - np.asarray(cfg.arena_center)) for p in cam_pos) + 2 * cfg.arena_side_cm
+         model.vis.map.zfar = float(far_cm / model.stat.extent) * 1.5
+         model.vis.map.znear = float(0.05 / model.stat.extent)
+@@ -177,6 +210,11 @@
+         rgb = self.renderer.render()
+         return rgb.mean(axis=2).round().astype(np.uint8)
+ 
++    def render_rgb(self, cam_name: str) -> np.ndarray:
++        """Colour image, uint8 (H, W, 3), exactly what the renderer produces (no blur, no noise)."""
++        self._update(cam_name)
++        return np.ascontiguousarray(self.renderer.render())
++
+     def render_parts(self, cam_name: str) -> np.ndarray:
+         """Per-pixel part id, uint8 (H, W), 0 = background (see PART_NAMES)."""
+         r = self.renderer
