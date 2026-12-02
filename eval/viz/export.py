@@ -4,6 +4,8 @@
 
 Input : <run>/<param_set>/f####/splatfacto/<ts>/gaussian_features_f####{_labeled,_marked,}.csv
         <run>/<param_set>/f####/splatfacto/<ts>/{splat.ply, dataparser_transforms.json}  (orientation)
+        or, when <run>/kinematics/angles.gauss.npz exists (kinematics.run --method ffnet): splat.ply alone,
+        labels = the network's most likely class (floater -> if_keep 0)
         <run>/kinematics/angles.csv, else kinematics_<param_set>.csv   (optional; angles + span/normal vectors)
         frame dir of the training input (transforms.json; optional; cameras for the "view from camN" mode),
         found via <run>/train_meta.json (train.run) or <run>/sweep_meta.json (old gpu/schedule)
@@ -80,6 +82,23 @@ def load_frame(path):
                             df[["R", "G", "B"]].values]).astype(np.float32)
 
 
+def load_frame_ply(d, probs):
+    """splat.ply (+ dataparser_transforms.json) and ffnet class probabilities (body, wing_L, wing_R, floater) -> FIELDS rows."""
+    v = PlyData.read(os.path.join(d, "splat.ply"))["vertex"]
+    with open(os.path.join(d, "dataparser_transforms.json")) as f:
+        t = json.load(f)
+    T, s = np.array(t["transform"]), t["scale"]
+    xyz = (np.stack([v["x"], v["y"], v["z"]], 1) / s - T[:, 3]) @ T[:, :3]
+    cls = np.asarray(probs, np.float32).argmax(1)
+    keep, label = cls != 3, np.where(cls == 3, 0, cls + 1)
+    scales = np.exp(np.stack([v[f"scale_{i}"] for i in range(3)], 1)) / s
+    q_ns = np.stack([v["rot_1"], v["rot_2"], v["rot_3"], v["rot_0"]], 1)  # wxyz -> xyzw
+    quats = (Rotation.from_matrix(T[:, :3].T) * Rotation.from_quat(q_ns)).as_quat()
+    rgb = 0.5 + 0.28209479177387814 * np.stack([v["f_dc_0"], v["f_dc_1"], v["f_dc_2"]], 1)  # = gaussians/extract_features SH_C0
+    op = 1.0 / (1.0 + np.exp(-np.asarray(v["opacity"], np.float64)))
+    return np.column_stack([xyz, op, keep, label, scales, quats, rgb]).astype(np.float32)
+
+
 def frames_root(run):
     """Directory holding the training-input f####/transforms.json for this run, or None."""
     run = os.path.abspath(run)
@@ -133,15 +152,30 @@ def export_cameras(run, frames, out):
 def export_run(run, param_set, out_root):
     frame_dirs = sorted(glob.glob(os.path.join(run, param_set, "f[0-9][0-9][0-9][0-9]")))
     frames, offsets, blocks, sources = [], [0], [], set()
+    gz = os.path.join(run, "kinematics", "angles.gauss.npz")  # kinematics.run --method ffnet
+    ff = None
+    if os.path.exists(gz):
+        g = np.load(gz)
+        ff = {int(f): g["probs"][g["off"][i]:g["off"][i + 1]] for i, f in enumerate(g["fids"])}
     for fd in frame_dirs:
-        path = frame_csv(fd)
-        if path is None:
-            continue
-        arr = load_frame(path)
-        frames.append(int(os.path.basename(fd)[1:]))
+        fid = int(os.path.basename(fd)[1:])
+        if ff is not None:
+            plys = sorted(glob.glob(os.path.join(fd, "*", "*", "splat.ply")))
+            if fid not in ff or not plys:
+                continue
+            arr = load_frame_ply(os.path.dirname(plys[-1]), ff[fid])
+            if len(arr) != len(ff[fid]):
+                raise SystemExit(f"{fd}: splat.ply rows differ from angles.gauss.npz")
+            sources.add("ffnet")
+        else:
+            path = frame_csv(fd)
+            if path is None:
+                continue
+            arr = load_frame(path)
+            sources.add(path.rsplit("_", 1)[-1] if path.endswith(("_labeled.csv", "_marked.csv")) else "raw")
+        frames.append(fid)
         blocks.append(arr)
         offsets.append(offsets[-1] + len(arr))
-        sources.add(path.rsplit("_", 1)[-1] if path.endswith(("_labeled.csv", "_marked.csv")) else "raw")
     if not frames:
         raise SystemExit(f"no frames under {run}/{param_set}")
 

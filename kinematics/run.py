@@ -1,7 +1,14 @@
-"""第 5 步 kinematics：一段连续帧的 `_labeled.csv` -> angles.csv。
+"""第 5 步 kinematics：一段连续帧 -> angles.csv。两种方法，--method auto（默认）按相机数选：
+  4 台 -> ffnet（kinematics/ffnet/，网络直接读第 2 步的 splat.ply，不需要第 3、4 步）；
+  3 台 -> plate（本文件，读第 4 步的 `_labeled.csv`）。相机数 = <run>/train_meta.json 的 data_dir 下首帧 transforms.json 的图像数。
 
-    python -m kinematics.run --run <recon_dir> --up=-z --fps 16000 [--param-set ratio3_sh0_dense]
-        [--out-name angles.csv] [--wing-qc {strict,off}]
+    python -m kinematics.run --run <recon_dir> --up=-z --fps 16000 [--method auto|plate|ffnet] [--param-set ...]
+        [--out-name angles.csv] [--wing-qc {strict,off}] [--ffnet-weights data/models/ffnet_v2.pt]
+
+--param-set 缺省：plate 用 ratio3_sh0_dense，ffnet 用 ratio3_sh0_dense_ds1（1/2 分辨率，网络的训练输入）。
+同目录另写 <out-name 去掉 .csv>.meta.json（方法、相机数、参数组、权重 sha256、代码提交号）；ffnet 再写
+<out-name 去掉 .csv>.gauss.npz（逐高斯类别概率，见 ffnet/infer.py）。换 --out-name 即可把两种方法的结果并排放。
+3 台相机强制 --method ffnet 会照跑但打印警告（3 相机上头尾判反约 10% 帧）。
 
 --up：输入点云坐标系里哪个方向朝上（必填）。真实 4 相机（easyWand 标定）是 -z，合成数据是 +z。
 计算前先转到 +z 朝上的实验室坐标系；头的方向默认取朝上的一端（锚点帧和链重启时），见 body_axis.py。
@@ -29,12 +36,15 @@ eta_flipfix，φ、体角不变；追加 qc_* 列。off = 不做。
 7. φ/θ/η 在平滑后的体坐标系里计算（逐帧体坐标系下的值保留为 *_rawbody）；φ、η 以整段圆均值为中心表示
    （smooth.unwrap_centered，不在 ±180° 处折回）。
 8. 翅角平滑：phi/theta/eta_{L,R}_smooth（smooth.smooth_wing_angles，移植 MATLAB smoothWingAngles.m）。
-   wing_masked 帧（segment 低置信即两翅粘连，或平板内点质量低）和段首段尾帧当作缺失、由 PCHIP 补；
+   wing_masked 帧（segment 低置信即两翅粘连，或平板内点质量低）当作缺失、由 PCHIP 补（段首段尾帧照常参与）；
    η 判反段（与迭代参考相差 > 90°）只在计算平滑曲线时翻转 180°（eta_flipfix），原始 η 和弦向量不改。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -443,36 +453,90 @@ def wing_angles_in_smoothed_frame(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+FFNET_WEIGHTS = Path(__file__).resolve().parents[1] / "data/models/ffnet_v2.pt"
+DEFAULT_PARAM_SET = {"plate": "ratio3_sh0_dense", "ffnet": "ratio3_sh0_dense_ds1"}
+
+
+def camera_count(run: Path) -> int:
+    """<run>/train_meta.json 的 data_dir 下首帧 transforms.json 的图像数（= 相机数）。"""
+    meta = run / "train_meta.json"
+    if not meta.exists():
+        raise SystemExit(f"{meta} missing: cannot count cameras, pass --method plate|ffnet")
+    data = Path(json.loads(meta.read_text())["data_dir"])
+    if not data.is_absolute():
+        data = Path(__file__).resolve().parents[1] / data
+    tf = sorted(data.glob("f[0-9]*/transforms.json"))
+    if not tf:
+        raise SystemExit(f"no f####/transforms.json under {data}: pass --method plate|ffnet")
+    return len(json.loads(tf[0].read_text())["frames"])
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", type=Path, required=True, help="重建结果目录，例如 outputs/ctrl_009/<run>")
     ap.add_argument("--up", required=True, choices=sorted(DATA_TO_LAB), help="真实 4 相机 -z，合成数据 +z")
     ap.add_argument("--fps", type=float, required=True, help="拍摄帧率：真实 4 相机 16000，合成数据 5000")
-    ap.add_argument("--param-set", default="ratio3_sh0_dense")
+    ap.add_argument("--method", default="auto", choices=("auto", "plate", "ffnet"),
+                    help="auto（默认）：4 台相机 ffnet，3 台 plate")
+    ap.add_argument("--param-set", default=None, help="缺省：plate ratio3_sh0_dense，ffnet ratio3_sh0_dense_ds1")
     ap.add_argument("--out-name", default="angles.csv")
     ap.add_argument("--wing-qc", default="strict", choices=("strict", "off"),
-                    help="平滑前的 θ/η 坏点门控（见 wing_qc.py）：strict（默认）= 逐帧证据 ∧ 局部谐波残差大的帧在平滑前置空，"
+                    help="plate 才有：平滑前的 θ/η 坏点门控（见 wing_qc.py）：strict（默认）= 逐帧证据 ∧ 局部谐波残差大的帧在平滑前置空，"
                          "φ 不受影响；off = 不做")
+    ap.add_argument("--ffnet-weights", type=Path, default=FFNET_WEIGHTS)
     args = ap.parse_args()
 
-    paths = discover_frames(args.run / args.param_set)
-    if not paths:
-        raise SystemExit(f"no *_labeled.csv under {args.run / args.param_set}")
-    print(f"[kinematics] {len(paths)} frames f{min(paths):04d}..f{max(paths):04d}")
+    cams = None
+    try:
+        cams = camera_count(args.run)
+    except SystemExit:
+        if args.method == "auto":
+            raise
+    method = args.method if args.method != "auto" else ("ffnet" if cams == 4 else "plate")
+    if method == "ffnet" and cams == 3:
+        print("[kinematics] WARNING: ffnet on a 3-camera run (head/tail flips on ~10% of frames); plate is the 3-camera method")
+    param_set = args.param_set or DEFAULT_PARAM_SET[method]
+    print(f"[kinematics] method {method} (cameras {cams}, --method {args.method}), param set {param_set}")
     to_lab = DATA_TO_LAB[args.up]
-    frames = {fid: load_parts(p, to_lab) for fid, p in paths.items()}
-
-    df = compute_angles(frames, args.fps, wing_qc=args.wing_qc)
-    for vec in ("sp_normal", "span_L", "span_R", "chord_L", "chord_R"):  # 向量写回输入坐标系（to_lab 是自己的逆）
-        cols = [f"{vec}_x", f"{vec}_y", f"{vec}_z"]
-        df[cols] = df[cols].to_numpy() @ to_lab
-    for pos in ("hinge_L", "hinge_R", "body_cm"):  # 位置同样写回（to_lab 是纯旋转、无平移）
-        cols = [f"{pos}_x", f"{pos}_y", f"{pos}_z"]
-        if set(cols) <= set(df.columns):
-            df[cols] = df[cols].to_numpy() @ to_lab
     out = args.run / "kinematics" / args.out_name
     out.parent.mkdir(parents=True, exist_ok=True)
+    meta = dict(method=method, cameras=cams, param_set=param_set, fps=args.fps, up=args.up, out=args.out_name)
+
+    if method == "ffnet":
+        from .ffnet.infer import run_segment  # torch 只在 ffnet 路径导入
+        df, gauss = run_segment(args.run / param_set, args.ffnet_weights, args.fps, to_lab)
+        np.savez_compressed(out.with_suffix(".gauss.npz"), **gauss)
+        meta.update(weights=str(args.ffnet_weights), weights_sha256=_sha256(args.ffnet_weights))
+    else:
+        paths = discover_frames(args.run / param_set)
+        if not paths:
+            raise SystemExit(f"no *_labeled.csv under {args.run / param_set}")
+        print(f"[kinematics] {len(paths)} frames f{min(paths):04d}..f{max(paths):04d}")
+        frames = {fid: load_parts(p, to_lab) for fid, p in paths.items()}
+        df = compute_angles(frames, args.fps, wing_qc=args.wing_qc)
+        for vec in ("sp_normal", "span_L", "span_R", "chord_L", "chord_R"):  # 向量写回输入坐标系（to_lab 是自己的逆）
+            cols = [f"{vec}_x", f"{vec}_y", f"{vec}_z"]
+            df[cols] = df[cols].to_numpy() @ to_lab
+        for pos in ("hinge_L", "hinge_R", "body_cm"):  # 位置同样写回（to_lab 是纯旋转、无平移）
+            cols = [f"{pos}_x", f"{pos}_y", f"{pos}_z"]
+            if set(cols) <= set(df.columns):
+                df[cols] = df[cols].to_numpy() @ to_lab
+        meta.update(wing_qc=args.wing_qc)
     df.to_csv(out, index=False)
+    try:
+        meta["commit"] = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parent,
+                                        capture_output=True, text=True).stdout.strip()
+    except OSError:
+        pass
+    out.with_suffix(".meta.json").write_text(json.dumps(meta, indent=1))
     print(f"[kinematics] status=ok {int((df['status'] == 'ok').sum())}/{len(df)} -> {out}")
 
 

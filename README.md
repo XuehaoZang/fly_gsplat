@@ -1,6 +1,6 @@
 # fly_gsplat
 
-用 4 相机高速录像，经逐帧 3D 高斯重建，得到果蝇的飞行运动学角度。
+用 3 或 4 相机高速录像，经逐帧 3D 高斯重建，得到果蝇的飞行运动学角度。
 
 **交付物是角度**：身体 yaw / pitch / roll，左右翅 φ（stroke）/ θ（deviation）/ η（pitch）。
 点云只是中间产物。所有角度都由本流程从高斯得到（不与旧 MATLAB 外壳流程混用）。当前的研究重点是 η。
@@ -8,10 +8,14 @@
 ## 流程
 
 ```
-原始数据 ──► 1 dataset ──► 2 train ──► 3 gaussians ──► 4 segment ──► 5 kinematics ──► angles.csv
-(sparse.mat,   图像+相机+hull   splat.ply    物理单位高斯表    body/wing 标签     角度
- easyWand.mat)                              (轮廓清理，标 if_keep)
+原始数据 ──► 1 dataset ──► 2 train ─┬─► 3 gaussians ──► 4 segment ──► 5 kinematics (plate) ──► angles.csv   3 相机
+(sparse.mat,   图像+相机+hull  splat.ply│  物理单位高斯表    body/wing 标签
+ easyWand.mat)                         │  (轮廓清理，标 if_keep)
+                                       └───────────────────────────► 5 kinematics (ffnet) ──► angles.csv   4 相机
 ```
+
+v2（tag `fly-gsplat-v2`）：第 5 步 `--method auto`（默认）按相机数选方法。**4 台相机用 ffnet**：网络直接读第 2 步的高斯（1/2 分辨率，
+参数组 `ratio3_sh0_dense_ds1`），不需要第 3、4 步；**3 台相机用平板法**（第 3–5 步，即 v1）。两者共用同一套角度定义和平滑。
 
 | # | 模块 | 粒度 | 输入 | 输出 |
 |---|---|---|---|---|
@@ -19,7 +23,7 @@
 | 2 | `train/` | 逐帧（2 个 GPU 并行） | `f####/` | `splat.ply`、`dataparser_transforms.json` |
 | 3 | `gaussians/` | 逐帧 | `splat.ply` + `dataparser_transforms.json`，另读第 1 步的图像和 `transforms.json`（轮廓清理） | `gaussian_features_f####.csv` 和 `_marked.csv`（多一列 `if_keep`，默认全保留） |
 | 4 | `segment/` | **整段** | 一段连续帧的 `_marked.csv` | `gaussian_features_f####_labeled.csv` |
-| 5 | `kinematics/` | **整段** | 一段连续帧的 `_labeled.csv`（另读同目录 `splat.ply`） | `kinematics/angles.csv` |
+| 5 | `kinematics/` | **整段** | plate：一段连续帧的 `_labeled.csv`（另读同目录 `splat.ply`）；ffnet：一段连续帧的 `splat.ply` + 权重 `data/models/ffnet_v2.pt` | `kinematics/angles.csv`（+ `angles.meta.json`；ffnet 另有 `angles.gauss.npz`） |
 
 横跨各模块的部分：`eval/viz/`（任意阶段的输出都能直接查看）、`eval/`（合成数据 GT 打分，**尚未实现**）、`utils/`（公共函数：`camera.py` 相机换算、`geometry.py` 几何原语、`pointcloud.py` kNN 连通分量）。
 
@@ -66,7 +70,7 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 | 2 `train.run` | 第 1 步的 `f####/` 全部三样 | `splat.ply` 等 | `--config`（配置里写 `frames`） | 逐帧，多 GPU |
 | 3 `gaussians.run` | `splat.ply` + `dataparser_transforms.json`；另读第 1 步的 `f####/images/` 和 `transforms.json`（轮廓清理） | `_features.csv`、`_marked.csv` | `--run --data` | 逐帧 |
 | 4 `segment.run` | 一段连续帧的 `_marked.csv`（≥20 帧，正常 ≥73 帧） | `_labeled.csv` | `--run --fps` | **整段** |
-| 5 `kinematics.run` | 一段连续帧的 `_labeled.csv` + 同目录 `splat.ply` + `dataparser_transforms.json` | `kinematics/angles.csv`（`--out-name` 可改名） | `--run --up --fps`（可选 `--wing-qc {strict,off}`，默认 strict） | **整段** |
+| 5 `kinematics.run` | plate：一段连续帧的 `_labeled.csv` + 同目录 `splat.ply` + `dataparser_transforms.json`；ffnet：`splat.ply` + `dataparser_transforms.json` + 权重 | `kinematics/angles.csv`（`--out-name` 可改名）+ `angles.meta.json`（ffnet 另有 `angles.gauss.npz`） | `--run --up --fps`（可选 `--method {auto,plate,ffnet}`，默认 auto；`--wing-qc {strict,off}`，默认 strict，只对 plate） | **整段** |
 
 **贯穿各步的约定**
 
@@ -102,7 +106,7 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 ## 2. train — 逐帧高斯训练
 
 - 入口 `train/run.py`：`python -m train.run --config train/configs/<run>.json [--gpus 0,1] [--workers-per-gpu 6]`。GPU 长任务用 `nohup setsid` 放到后台。
-- 配置（`train/configs/`，每段视频一个）：`name, data_dir, out_root, frames{start,end(不含)}, param_set, max_iters`。参数组只在 `train/param_sets.json` 定义一份，生产用 `ratio3_sh0_dense`。
+- 配置（`train/configs/`，每段视频一个）：`name, data_dir, out_root, frames{start,end(不含)}, param_set, max_iters`。参数组只在 `train/param_sets.json` 定义一份：`ratio3_sh0_dense`（v1 的 4 相机生产），`ratio3_sh0_dense_ds1`（同参数、1/2 分辨率 `--pipeline.model.num-downscales 1`；v2 的 4 相机 ffnet 输入，2000 次迭代；3 相机 ctrl_119 用它跑 750 次迭代）。
 - 输入：`<data_dir>/f####/{images, transforms.json, init_points.ply}`（第 1 步的输出；缺了就报错，train 不再顺手生成）。
 - 每帧：`ns-train splatfacto`（`--vis tensorboard`、白背景、`--eval-mode all`）→ `ns-export gaussian-splat` → 记录高斯数、scale_ratio 中位数、耗时 → 删掉 checkpoint 和 tfevents。
 - 输出：`<out_root>/<name>/<param_set>/f####/splatfacto/<时间戳>/{splat.ply, dataparser_transforms.json, config.yml}`；`<out_root>/<name>/_progress/*.jsonl`、`train_summary.json`、`train_meta.json`（参数组和迭代数，换参数必须换 name）。
@@ -156,6 +160,34 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 
 ---
 
+## 5b. kinematics/ffnet — 4 相机：网络从高斯直接出角度（v2）
+
+- 调用：`kinematics.run --method ffnet`（4 台相机时 `auto` 就选它）。需要 CUDA，单进程，每段 480 帧约 25 秒（RTX A5000）。
+- 输入：`<run>/ratio3_sh0_dense_ds1/f####/splatfacto/<时间戳>/{splat.ply, dataparser_transforms.json}`，权重 `data/models/ffnet_v2.pt`（87 MB，不进 git；sha256 `7a963d2e6d8e79bb5b09cc4e365448271744a39926853fcd6c5d432eddb34eef`，也写进每段的 `angles.meta.json`；NAS 备份 `Z:\Xuehao\fly_gsplat_models\ffnet_v2.pt`；`--ffnet-weights` 可换）。
+- 输出：`kinematics/angles.csv`（列同平板法的 `io.OUTPUT_COLUMNS` + `*_smooth`，另有 `hinge_*`、`body_cm_*`；没有平板、QC 诊断列）、`kinematics/angles.gauss.npz`（`fids, off, probs`：第 i 帧的高斯 = `off[i]:off[i+1]`，行序 = `splat.ply`，`probs` = body / wing_L / wing_R / floater 的概率）。`eval.viz.export` 读到 `angles.gauss.npz` 时用网络的类别着色（需 `--param-set ratio3_sh0_dense_ds1`）。
+- 原理：GaussNet 把每帧高斯（实验室系，减帧中心）体素化成 48³ × 10 通道，3D 卷积编码，解码出 5100 个有序表面点（模板点序）并给每个高斯分 4 类；角度由点按合成 GT 的同一定义算出（`adapter.py`：胸部、翅的刚体拟合给翅根和弦向），再走与平板法相同的平滑。没有逐帧连续性假设，单帧可用。
+
+| 模块 | 输入 → 输出 |
+|---|---|
+| `splat.py` | `splat.ply` → 标定系高斯（中心、协方差、不透明度）；网络输入（cm、(100 µm)²） |
+| `net.py` | 高斯 → 体素 → 5100 点 + 逐高斯 4 类（GaussNet）；读权重、拼批 |
+| `adapter.py` + `template.npz` | 5100 点 → 9 个角 + 平滑后的 `angles.csv` 表；模板 = 胸部系翅根、翅系弦向（模型常数） |
+| `infer.py` | 一段 `splat.ply` + 权重 → 角度表 + 逐高斯概率（`kinematics.run` 调用） |
+| `data.py` | 训练缓存：合成段 / 姿态试验的 ds1 高斯 + `gt.h5` → `outputs/ffnet/cache/<段>/*.npy`（逐高斯标签、GT 点、GT 角）；数据集与增强 |
+| `train.py` | 缓存 → `outputs/ffnet/runs/<run>/{best.pt, weights.pt, log.csv, val.csv}`；v2 配方写死为常数 |
+| `posegen.py` + `posegen_calib.npz` + `split.csv` | MATLAB 外壳法的体角/翅角（`*_cleaned.mat`）→ 姿态重放试验（每帧一个独立姿态的 rollout），交给渲染器出训练图像 |
+
+- 训练数据（v2）：合成 Expr113 的 17 段（`data.TRAIN`，各 480 帧），加姿态试验 228 个 4 相机（`_v2s1`）+ 114 个 3 相机（`_c3s1`），只取 GT pitch ≥ 0 的帧；验证 4 段（`data.VAL`：Mov044/132/341/354）；合成测试集 9 段没进过训练或模型选择。增强与损失见 `data.py`、`train.py` 文件头。
+- 复现 v2 权重（约 2.6 小时 GPU）：
+  1. 姿态试验：`python -m kinematics.ffnet.posegen extract --root <Analysis 目录> --expr 113|119 --out outputs/ffnet/pose/extract<expr>`，再 `posegen make --extract ... --templates data/synth16k/assets/rollouts --split-csv kinematics/ffnet/split.csv --per-movie 24 --variants 2 --box-p 0.6 --seed 101 --tag _v2s1`（3 相机 `--seed 201 --tag _c3s1 --fps 8000`；`split.csv` 是合成段按模板分组的 dev/test 划分，test 模板不用）→ 渲染（`synth16k-render` 分支的 `eval.render.run`，commit d62baa5：`--up`、`--membrane-alpha U(0.20,0.55)`、`--body-gray U(0.13,0.21)`）→ 第 1、2 步（`ratio3_sh0_dense_ds1`；4 相机 2000 次迭代、ctrl_009 标定，3 相机 750 次、ctrl_119 标定）。生产脚本见原型分支 `ffnet-proto`（tag `ffnet-proto-v21b`）。
+  2. 缓存：`python -m kinematics.ffnet.data --segs Mov010,...,<试验名>`（需要 `eval-synth` 工作树，`FFNET_EVAL` 指定路径）。
+  3. 训练：`python -m kinematics.ffnet.train --run v2`，把 `outputs/ffnet/runs/v2/weights.pt` 拷成 `data/models/ffnet_v2.pt`。
+- 已知局限：
+  - 3 台相机上不用 ffnet：头尾判反约 10% 帧（v1 平板法 0 翻转），`--method ffnet` 强制时打印警告。
+  - 真实 4 相机对 JEB（15 段高置信帧）：翅 θ、η 略好于 v1，身体（尤其 roll 1.2° vs 0.7°）略差，身体错误帧 1.3% vs 0.3%；JEB 自身噪声大，这些差别不确定。
+  - 合成到真实的差距：真实 ds1 高斯的不透明度比合成低、腿伸展（合成里收着），增强只部分覆盖。
+  - 在别的机器上训练的段，`train_meta.json` 的 `data_dir` 在本机不存在，`auto` 数不出相机数会报错，需显式给 `--method`。
+
 ## v1 合成精度（tag `fly-gsplat-v1`）
 
 合成 16 kHz 测试集 9 段（第 3–5 步全部默认值，一次性评测，评测后没有改过任何代码或选项）；平滑 RMSE，不扣偏差，窗口 [36,444)，单位°。dev 21 段为 r11_qces（与 v1 默认逐位相同）用同一评分器重打的分。
@@ -192,7 +224,7 @@ python -m dataset.make_hull         --data data/<run> [--frames 425-905]
 python -m train.run                 --config train/configs/<run>.json
 python -m gaussians.run             --run <recon_dir> --data data/<run>
 python -m segment.run               --run <recon_dir> --fps 16000
-python -m kinematics.run            --run <recon_dir> --up=-z --fps 16000
+python -m kinematics.run            --run <recon_dir> --up=-z --fps 16000              # 4 相机 -> ffnet（读 ds1 高斯，可跳过第 3、4 步）；3 相机 -> plate
 python -m eval.viz.export           --run <recon_dir> [<recon_dir> ...] --out outputs/viz
 python -m eval.viz.view             --data outputs/viz          # 浏览器打开 http://localhost:8765
 # python -m eval.synth              --trial LOW                 # 尚未实现
