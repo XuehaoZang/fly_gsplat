@@ -3,7 +3,7 @@
 只屏蔽 θ、η；φ 不接受屏蔽，φ 平滑列由 run.smooth_wing_columns 走默认路径单独算，所以与 off 逐位相同。
 
 输入（kinematics.run 内部的角度表，同 angles.csv 的列）：phi/theta/eta_{L,R}（原始，已是 unwrap_centered 表示）、
-span_{L,R}_{x,y,z}、plate_n_{L,R}、segment_low_conf、wing_swapped、wing_masked_{L,R}；trusted = run.full_window_frames。
+span_{L,R}_{x,y,z}、plate_n_{L,R}、segment_low_conf、wing_swapped、wing_masked_{L,R}；trusted = 调用方给的可用帧（run.compute_angles 自 2026-12-02 起传全真，段首段尾照常参与）。
 ignore = ~trusted | wing_masked。屏蔽只落在 trusted ∧ ~wing_masked 且该角原始值有限的帧上。
 输出：theta/eta 的屏蔽帧 -> run.smooth_wing_columns（PCHIP 补）；追加列 qc_*（见 qc_columns）。off 时不加列。
 

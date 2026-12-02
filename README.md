@@ -143,7 +143,7 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
   6. 弦向 = 平板法向 × 翅展；符号 = 前缘朝运动方向（翅展的帧间变化）+ 逐帧连续链（`wing.resolve_chord_signs`）。
   7. φ/θ/η 在**平滑后的体坐标系**里计算（逐帧体坐标系下的值保留为 `*_rawbody`）。φ、η 以整段圆均值为中心表示（不在 ±180° 处折回，切口远离数据，也不会像逐帧 unwrap 那样累积整圈漂移）。
   角度约定与 JEB 外壳法（`hullAna_class.bodyAngles/wingAngles`）相同，用 JEB 自己的向量逐帧核对过（9 个角度差 0.000°）：φ 的侧向参考是 x_sp × n_sp，前拍极限附近 ≈ 0°、后拍极限附近 ≈ 180°，左右翅相同；拍动平面法向 = x_body 绕 y_body 转 −45°，朝下时改转 +45°。
-  8. 翅角平滑（`smooth.py`，移植 MATLAB `smoothWingAngles.m`，窗口按 fps 换算）：`wing_masked` 帧（segment 低置信即两翅粘连，或平板内点质量 < 0.4）和段首段尾帧当作缺失，PCHIP 补；另加 φ 自身 Hampel；η 判反段（与迭代参考相差 > 90°）只在计算平滑曲线时翻转 180°，原始 η 和弦向量不改 → `phi/theta/eta_{L,R}_smooth`。
+  8. 翅角平滑（`smooth.py`，移植 MATLAB `smoothWingAngles.m`，窗口按 fps 换算）：`wing_masked` 帧（segment 低置信即两翅粘连，或平板内点质量 < 0.4）当作缺失，PCHIP 补（段首段尾帧照常参与：2026-12-02 前它们也被当作缺失、填成最近值，每段首尾各 round(36 × fps / 16000) 帧的翅角平滑列是平线；合成 4 个验证段整段 φ RMSE 20 → 4，段中逐位不变）；另加 φ 自身 Hampel；η 判反段（与迭代参考相差 > 90°）只在计算平滑曲线时翻转 180°，原始 η 和弦向量不改 → `phi/theta/eta_{L,R}_smooth`。
   9. 翅角门控 `--wing-qc {off,strict}`（`wing_qc.py`，默认 strict；2026-11-15 由沙箱 T3 的 evidence_eta_strict 合入，数值原样）：在第 8 步平滑**之前**，把 θ、η 的坏帧置空（之后同样 PCHIP 补）。
      - 模块：`kinematics/wing_qc.py`（判据）+ `run.smooth_wing_columns`（平滑）。输入：run 内部的 φ/θ/η 原始角、`span_{L,R}`、`plate_n_{L,R}`、`segment_low_conf`、`wing_swapped`、`wing_masked_{L,R}`。输出：θ、η 的 `*_smooth`、`eta_flipfix_*`，以及每帧屏蔽标记 `qc_mask_{theta,eta}_{L,R}` 和诊断列 `qc_evid/z/r/rev/Tloc/period`（见下）。
      - 屏蔽 = 逐帧证据 ∧ 局部谐波残差大。证据位：1 两翅贴近（展夹角 < 19.5° 或 segment 低置信）、4 左右互换（前后各扩 1 帧）、8 平板高斯数比 ±T/2 中位数减半、16 翅展帧间跳变（> 3×局部中位数 + 5°）。残差：±0.75 个周期窗口内 3 次谐波的稳健拟合（局部频率 ±20%），z > 4 且 |r| > 10° / 20°（θ，中拍 / 翻转期）、15° / 30°（η）。不含「平板质量掉 25%」位：翻转时翅侧对相机，质量本来就掉，会把真实快速旋转当坏帧（沙箱的 evidence_eta 因此压低了 17.7% 的真实 η 峰）。

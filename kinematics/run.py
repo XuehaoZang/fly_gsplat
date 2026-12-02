@@ -346,13 +346,15 @@ def compute_angles(
     for s in ("L", "R"):
         for a in ("phi", "eta"):  # 原始 φ/η 也用与平滑列相同的连续表示
             df[f"{a}_{s}"] = unwrap_centered(df[f"{a}_{s}"].to_numpy())
+    # 翅角不把段首段尾（segment 累积窗口不完整）当缺失：那里的原始翅角与段中同样可用，当缺失会被填成平线（2026-12-02）
+    wing_ok = np.ones(len(df), dtype=bool)
     qc, qc_cols = None, None
     if wing_qc != "off":  # 平滑前的 θ/η 坏点门控（wing_qc.py）
         from .wing_qc import compute_wing_qc  # wing_qc 要用本模块的 wingbeat_period，延迟导入避开循环
-        qc, qc_cols, period = compute_wing_qc(df, fps, trusted)
+        qc, qc_cols, period = compute_wing_qc(df, fps, wing_ok)
         print(f"[wing_qc] {wing_qc}: period {period} frames, masks theta/eta (L+R) "
               f"{int(sum(q['theta_mask'].sum() for q in qc.values()))}/{int(sum(q['eta_mask'].sum() for q in qc.values()))}")
-    smooth_wing_columns(df, fps, trusted, qc)
+    smooth_wing_columns(df, fps, wing_ok, qc)
     df = df.merge(vol_diag, on="frame_id", how="left")  # 诊断列放在最后（只加列）
     df = df.merge(extra["hinge_diag"], on="frame_id", how="left")
     if qc_cols is not None:  # --wing-qc：qc_* 列放在最后（只加列）
