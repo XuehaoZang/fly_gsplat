@@ -3,7 +3,9 @@
     python -m dataset.sparse_to_images --sparse /mnt/x/.../Expr_009_mov_003 --calib <calibration_easyWandData.mat> \
         --out data/ctrl_009/003 --frames 425-905
 
-输入：<sparse>/Camera{c}*_sparse.mat（MATLAB v7.3 / HDF5；/frames/indIm 的第 f 项是第 f 帧的 (行, 列, 灰度)，
+输入：<sparse>/Camera{c}*_sparse.mat，或每台相机都有 Camera{c}*_sparse_tracking.mat 时优先用后者
+     （旧 MATLAB 流程判定"可能两只果蝇"时另跑 tracking，只留主果蝇 ±120 px 框；JEB 也用它重建。
+     2026-11-16 起 acq 直接产出 tracking 版，文件名就是 _sparse.mat）。（MATLAB v7.3 / HDF5；/frames/indIm 的第 f 项是第 f 帧的 (行, 列, 灰度)，
      行列从 1 开始计），按文件名排序依次对应相机 1..N。
 输出：<out>/f####/images/P{f}CAM{c}.png，白底（255）8 位灰度、整幅分辨率、无损。
 --frames a-b 含 a 不含 b（与 train 配置的 frames 一致）。图像尺寸取自 easyWand 标定。
@@ -26,10 +28,12 @@ def parse_frames(spec: str) -> list[int]:
 
 
 def sparse_files(sparse_dir: Path) -> list[Path]:
-    files = sorted(Path(sparse_dir).glob("Camera*_sparse.mat"))
-    if not files:
+    """每台相机一个 sparse 文件：所有相机都有 _sparse_tracking.mat 时用它（多果蝇录像），否则用 _sparse.mat。"""
+    plain = sorted(Path(sparse_dir).glob("Camera*_sparse.mat"))
+    tracking = sorted(Path(sparse_dir).glob("Camera*_sparse_tracking.mat"))
+    if not plain and not tracking:
         raise SystemExit(f"no Camera*_sparse.mat under {sparse_dir}")
-    return files
+    return tracking if len(tracking) >= len(plain) else plain
 
 
 def frame_image(sp: h5py.File, frame: int, w: int, h: int) -> np.ndarray:
@@ -73,7 +77,7 @@ def main() -> None:
     finally:
         for sp in handles:
             sp.close()
-    print(f"[sparse_to_images] {len(frames)} frames x {len(files)} cams -> {args.out}")
+    print(f"[sparse_to_images] {len(frames)} frames x {len(files)} cams ({files[0].name}) -> {args.out}")
 
 
 if __name__ == "__main__":

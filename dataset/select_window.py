@@ -2,8 +2,8 @@
 
     python -m dataset.select_window --sparse <单段目录或含多段的根目录> --out windows.csv --fps 16000 [--only 5,14,15]
 
-输入：单段 sparse 目录（含 3 或 4 个 Camera{c}*_sparse.mat），或根目录（递归找 Expr_*_mov_* 目录，批量）。
-输出：每段一行 CSV：mov, n_frames, n_cams, cam{c}_runs, intersection_runs, frames_start, frames_end, status。
+输入：单段 sparse 目录（含 3 或 4 个 Camera{c}*_sparse.mat；都有 _sparse_tracking.mat 时用 tracking 版，见 sparse_to_images.sparse_files），或根目录（递归找 Expr_*_mov_* 目录，批量）。
+输出：每段一行 CSV：mov, n_frames, n_cams, cam{c}_runs, intersection_runs, frames_start, frames_end, status, sparse（tracking / plain）。
       3 相机时 cam4_runs 留空。frames 含 start 不含 end（可直接作 sparse_to_images --frames / 训练配置 frames）；status = ok / no_signal。
 
 算法（常数来自 ctrl_009 valid480 的旧实现，是 16 kHz 下的值，按 fps/16000 缩放取整）：
@@ -20,6 +20,8 @@ import csv
 from pathlib import Path
 
 import h5py
+
+from .sparse_to_images import sparse_files
 
 MARGIN_16K = 160       # 约 10 ms：入画/出画过渡帧，有检测也不可靠
 MIN_SIGNAL_16K = 480   # 信号段不超过这个长度就判无信号
@@ -65,7 +67,7 @@ def _fmt(runs: list[tuple[int, int]]) -> str:
 
 def select_window(sparse_dir: Path, fps: int) -> dict:
     margin, min_signal, train = window_consts(fps)
-    files = sorted(Path(sparse_dir).glob("Camera*_sparse.mat"))
+    files = sparse_files(sparse_dir)
     if len(files) not in (3, 4):
         raise SystemExit(f"{sparse_dir}: expected 3 or 4 Camera*_sparse.mat, found {len(files)}")
     cam_runs, sets, n_frames = [], [], set()
@@ -80,7 +82,8 @@ def select_window(sparse_dir: Path, fps: int) -> dict:
     best = max(inter, key=lambda r: r[1] - r[0]) if inter else None
     length = best[1] - best[0] + 1 if best else 0
     row = {"mov": Path(sparse_dir).name.split("mov_")[-1], "n_frames": "/".join(map(str, sorted(n_frames))),
-           "n_cams": len(files), "intersection_runs": _fmt(inter)}
+           "n_cams": len(files), "sparse": "tracking" if "_tracking" in files[0].name else "plain",
+           "intersection_runs": _fmt(inter)}
     for c, tr in enumerate(cam_runs, 1):
         row[f"cam{c}_runs"] = _fmt(tr)
     if length > min_signal:
@@ -98,7 +101,7 @@ def find_segments(path: Path) -> list[Path]:
 
 
 COLS = ["mov", "n_frames", "n_cams", "cam1_runs", "cam2_runs", "cam3_runs", "cam4_runs",
-        "intersection_runs", "frames_start", "frames_end", "status"]
+        "intersection_runs", "frames_start", "frames_end", "status", "sparse"]
 
 
 def main() -> None:
