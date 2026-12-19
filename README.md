@@ -105,11 +105,15 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 
 ## 2. train — 逐帧高斯训练
 
-- 入口 `train/run.py`：`python -m train.run --config train/configs/<run>.json [--gpus 0,1] [--workers-per-gpu 6]`。GPU 长任务用 `nohup setsid` 放到后台。
-- 配置（`train/configs/`，每段视频一个）：`name, data_dir, out_root, frames{start,end(不含)}, param_set, max_iters`。参数组只在 `train/param_sets.json` 定义一份：`ratio3_sh0_dense`（v1 的 4 相机生产），`ratio3_sh0_dense_ds1`（同参数、1/2 分辨率 `--pipeline.model.num-downscales 1`；v2 的 4 相机 ffnet 输入，2000 次迭代；3 相机 ctrl_119 用它跑 750 次迭代）。
+- 入口 `train/run.py`：`python -m train.run --config train/configs/<run>.json [--engine ns|fast] [--gpus 0,1] [--workers-per-gpu 6] [--batch 8]`。GPU 长任务用 `nohup setsid` 放到后台。
+- 两个引擎，输入、输出、队列、断点续跑完全相同，算法相同（见下），只是速度不同：
+  - `ns`（默认）：每帧一个 `ns-train splatfacto` + `ns-export` 子进程（`train/worker.py`），每 GPU 若干 worker。
+  - `fast`（`train/fast.py`，2026-12-19 起量产用）：每 GPU 一个常驻进程，K 帧（`--batch`，默认 8）合批训练：K 帧的高斯沿一个远离所有相机光轴的方向错开放置、各配自己的相机，合成一次 `gsplat.rasterization`；每帧的损失、尺度正则、Adam、密化都按高斯独立计算，所以每帧的算法与 `ns` 相同。超参数不手抄：同一组 ns-train 命令行经 tyro 解析成 TrainerConfig 后读取；相机顺序用 nerfstudio 同一个采样器。只实现 `sh_degree 0`、白背景、种子点初始化、`max_iters ≤ 3000`。
+    为什么：WSL2 上训练循环受整机 kernel 发射吞吐限制（每步 236 次发射 × 16 µs），多进程不叠加，合批把发射次数摊薄。750 步、一张 RTX 3090：`ns` 6 workers 6.8 s/帧，`fast` K=8 1.5 s/帧（K=16 1.4）；三段合成数据上 ffnet 角度的逐帧差落在 `ns` 自身重跑噪声内（`sandbox/inproc/RESULT_A1b.md`）。
+- 配置（`train/configs/`，每段视频一个）：`name, data_dir, out_root, frames{start,end(不含)}, param_set, max_iters`。参数组只在 `train/param_sets.json` 定义一份：`ratio3_sh0_dense`（v1 的 4 相机生产），`ratio3_sh0_dense_ds1`（同参数、1/2 分辨率 `--pipeline.model.num-downscales 1`；v2 的 4 相机 ffnet 输入；量产 **750 次迭代**（2026-12-19 起，`--engine fast`；下文 v2 评测时为 2000），3 相机 ctrl_119 也是 750）。
 - 输入：`<data_dir>/f####/{images, transforms.json, init_points.ply}`（第 1 步的输出；缺了就报错，train 不再顺手生成）。
-- 每帧：`ns-train splatfacto`（`--vis tensorboard`、白背景、`--eval-mode all`）→ `ns-export gaussian-splat` → 记录高斯数、scale_ratio 中位数、耗时 → 删掉 checkpoint 和 tfevents。
-- 输出：`<out_root>/<name>/<param_set>/f####/splatfacto/<时间戳>/{splat.ply, dataparser_transforms.json, config.yml}`；`<out_root>/<name>/_progress/*.jsonl`、`train_summary.json`、`train_meta.json`（参数组和迭代数，换参数必须换 name）。
+- `ns` 引擎每帧：`ns-train splatfacto`（`--vis tensorboard`、白背景、`--eval-mode all`）→ `ns-export gaussian-splat` → 记录高斯数、scale_ratio 中位数、耗时 → 删掉 checkpoint 和 tfevents。`fast` 引擎每批：dataparser + 初始化 → 合批训练 → 直接写 `splat.ply`（字段、过滤与 ns-export 相同）。
+- 输出：`<out_root>/<name>/<param_set>/f####/splatfacto/<时间戳>/{splat.ply, dataparser_transforms.json, config.yml}`；`<out_root>/<name>/_progress/*.jsonl`、`train_summary.json`、`train_meta.json`（参数组、迭代数和引擎，换了必须换 name）。
 - 多 GPU：每张卡起若干 worker，worker 通过原子重命名从 `_queue/pending/` 认领帧。已有 `splat.ply` 的帧会跳过，所以可以断点续跑。
 - 训练不是确定性的：同一帧训两次，高斯中心的双向平均最近距离约 0.06 mm，高斯数相差可达 ~10%。
 - `splat.ply` 的字段：`x,y,z`、`scale_0..2`（log）、`rot_0..3`（四元数 wxyz）、`opacity`（logit）、`f_dc_0..2`（颜色）。坐标在 nerfstudio 归一化空间里，**不能直接用**，要经过第 3 步换算。
@@ -243,7 +247,7 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 python -m dataset.sparse_to_images  --sparse /mnt/x/<...>/Expr_009_mov_003 --calib <easyWand.mat> --out data/<run> --frames 425-905
 python -m dataset.make_transforms   --calib <easyWand.mat> --out data/<run>
 python -m dataset.make_hull         --data data/<run> [--frames 425-905]
-python -m train.run                 --config train/configs/<run>.json
+python -m train.run                 --config train/configs/<run>.json --engine fast        # 量产；--engine ns 为旧的 ns-train 路径
 python -m gaussians.run             --run <recon_dir> --data data/<run>
 python -m segment.run               --run <recon_dir> --fps 16000
 python -m kinematics.run            --run <recon_dir> --up=-z --fps 16000              # 4 相机 -> ffnet（读 ds1 高斯，可跳过第 3、4 步）；3 相机 -> plate
