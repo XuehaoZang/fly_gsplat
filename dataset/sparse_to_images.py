@@ -39,9 +39,11 @@ def sparse_files(sparse_dir: Path) -> list[Path]:
 def frame_image(sp: h5py.File, frame: int, w: int, h: int) -> np.ndarray:
     """一台相机第 frame 帧的整幅图（白底，前景为录到的灰度值）。"""
     ind = sp[sp["/frames/indIm"][0][frame]][:]
+    im = np.full((h, w), 255, dtype=np.uint8)
+    if ind.ndim != 2:  # MATLAB 空矩阵（0x3）在 v7.3 里存成一维 [0 3]：这一帧没有前景像素
+        return im
     if ind.shape[0] == 3:
         ind = ind.T
-    im = np.full((h, w), 255, dtype=np.uint8)
     if ind.size > 0:
         rows = ind[:, 0].astype(int) - 1
         cols = ind[:, 1].astype(int) - 1
