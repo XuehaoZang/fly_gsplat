@@ -14,7 +14,7 @@
 增强（只训练时；高斯和标签一起变换，精确，不需重渲染）：T = Rz(U(−180°,180°)) · R · diag(s_iso · s_aniso)；
   R：概率 0.5 绕随机轴转 U(0, 60°)；各向同性缩放概率 0.5 U(0.88, 1.12)；各向异性缩放概率 0.5（这些样本的辅助翅角损失不计）；
   丢弃：概率 0.5 随机丢 U(0, 0.35) 比例的高斯；不透明度：概率 0.5 整帧乘 U(0.55, 1)（真实 ds1 不透明度比合成低）。
-姿态试验只取 GT pitch ≥ 0 的帧（去掉头朝下）。
+姿态试验只取 GT pitch ≥ 0 的帧（去掉头朝下）——v2 的做法；第二代（train.py --min-pitch none）不过滤，全球面姿态都训。
 """
 from __future__ import annotations
 
@@ -39,8 +39,8 @@ ROOT = Path(__file__).resolve().parents[2]
 EVAL = Path(os.environ.get("FFNET_EVAL", str(ROOT.parent / "fly_gsplat-eval-synth")))  # eval-synth 分支的工作树
 RECON = ROOT / "outputs/synth16k_ds1"
 GT = ROOT / "data/synth16k"
-POSE_RECON = ROOT / "outputs/pose_ds1"  # posegen.py 的姿态试验：<name> = Expr119Mov004_v2s1__pose 等
-POSE_GT = ROOT / "data/pose"
+POSE_RECON = Path(os.environ.get("FFNET_POSE_RECON", str(ROOT / "outputs/pose_ds1")))  # posegen.py 的姿态试验：<name> = Expr119Mov004_v2s1__pose 等
+POSE_GT = Path(os.environ.get("FFNET_POSE_GT", str(ROOT / "data/pose")))  # 第二代（2026-12-23 起）：FFNET_POSE_RECON=outputs/pose_g2 FFNET_POSE_GT=data/pose_g2 FFNET_CACHE=outputs/ffnet_g2/cache
 OUT = Path(os.environ.get("FFNET_CACHE", str(ROOT / "outputs/ffnet/cache")))
 PARAM = "ratio3_sh0_dense_ds1"
 FLOATER_UM = 150.0  # = eval/synth/layers.py L2_MAX_UM
@@ -69,15 +69,6 @@ def full_name(mov: str) -> str:
     return m[0].name
 
 
-def sp_flipped(yaw: float, pitch: float, roll: float) -> bool:
-    """kinematics.body.stroke_plane_normal 是否走了"朝下改转 +45°"的分支（头朝下约 45° 以上或大 roll 时）。"""
-    from utils import geometry as geo
-
-    from ..body import STROKE_PLANE_PITCH_DEG, y_body_from_roll
-    yr, pr = math.radians(yaw), math.radians(pitch)
-    x = np.array([math.cos(pr) * math.cos(yr), math.cos(pr) * math.sin(yr), math.sin(pr)])
-    n = geo.rodrigues_rotate(x, y_body_from_roll(x, roll), math.radians(-STROKE_PLANE_PITCH_DEG))
-    return float(n[2]) < 0.0
 
 
 def build(mov: str) -> str:
@@ -146,8 +137,6 @@ def build(mov: str) -> str:
         for fid in range(n):
             r = ad.frame(X[fid] @ A.T)  # 实验室系（gt.h5 的 up：4 相机 -z，3 相机 +z）
             ang[fid] = [r[k] for k in ANGLES]
-            if sp_flipped(r["yaw"], r["pitch"], r["roll"]):  # 拍动平面按重力规则翻转的帧：翅角定义跳变，辅助翅角不作标签
-                ang[fid, 3:] = np.nan
     else:
         ang = gt[ANGLES].to_numpy(np.float64)
     np.save(out / "ang.npy", ang)
@@ -162,6 +151,27 @@ def build(mov: str) -> str:
 
 
 WING_ANG = slice(3, 9)
+
+
+def canon_frame(pos: np.ndarray, op: np.ndarray) -> np.ndarray:
+    """A 路线（12-23）：由输入高斯算一个确定的规范坐标系 R（3×3，行 = 规范轴在原系中的方向；p_canon = R p）。
+    不透明度加权 PCA：e1 = 主轴、e2 = 次轴，符号由加权三阶矩（偏度）定正，e3 = e1 × e2。网络在规范系里预测，输出再转回去，
+    使 f(Q x) = Q f(x) 对任意旋转 Q 成立（canonicalization 等变），全球面姿态只剩 PCA 的离散歧义要学。"""
+    w = np.asarray(op, np.float64); w = w / max(w.sum(), 1e-9)
+    p = np.asarray(pos, np.float64); c = w @ p; q = p - c
+    C = (q * w[:, None]).T @ q
+    _, V = np.linalg.eigh(C)  # ascending
+    e1, e2 = V[:, 2], V[:, 1]
+    if (w @ (q @ e1) ** 3) < 0: e1 = -e1
+    if (w @ (q @ e2) ** 3) < 0: e2 = -e2
+    return np.stack([e1, e2, np.cross(e1, e2)])
+
+
+def apply_frame(R: np.ndarray, pos, cov, pts=None):
+    """把 pos (N,3)、cov (N,6)、pts (P,3) 转到规范系。"""
+    pos = pos @ R.T
+    cov = cov6(R[None] @ m3(cov) @ R.T[None])
+    return (pos, cov) if pts is None else (pos, cov, pts @ R.T)
 
 
 def rand_rot(rng, max_deg):
@@ -187,7 +197,8 @@ class Seg:
 
 class Frames(Dataset):
     def __init__(self, movs: list[str], step: int = 1, augment: bool = False, rot_deg=60.0, rot_p=0.5, scale=0.12,
-                 drop_max=0.2, seed=0, frames=None, yaw_deg=0.0, min_pitch=None, op_lo=1.0):
+                 drop_max=0.2, seed=0, frames=None, yaw_deg=0.0, min_pitch=None, op_lo=1.0, canon=False):
+        self.canon = canon  # True：样本（增广之后）转到 canon_frame 的规范系，并带上 R（12-23 A 路线）
         self.segs = [Seg(m) for m in movs]
         self.items = [(i, f) for i, s in enumerate(self.segs) for f in (range(len(s.ok)) if frames is None else frames) if s.ok[f] and f % step == 0
                       and (min_pitch is None or s.ang[f, 1] >= min_pitch)]  # min_pitch：只要 GT 身体 pitch >= 该值的帧（2026-11-28，去掉头朝下的姿态试验帧）
@@ -232,11 +243,24 @@ class Frames(Dataset):
                 pos, cov, op, lab = pos[keep], cov[keep], op[keep], lab[keep]
             if self.op_lo < 1 and rng.random() < 0.5:
                 op = (op * rng.uniform(self.op_lo, 1.0)).astype(np.float32)
-        return dict(pos=pos.astype(np.float32), cov=cov.astype(np.float32), op=op, lab=lab, pts=pts.astype(np.float32),
-                    ang=ang, aux_ok=aux_ok)
+        d = dict(pos=pos.astype(np.float32), cov=cov.astype(np.float32), op=op, lab=lab, pts=pts.astype(np.float32),
+                 ang=ang, aux_ok=aux_ok)
+        if self.canon:
+            R = canon_frame(pos, op)
+            pos, cov, pts = apply_frame(R, pos, cov, pts)
+            d.update(pos=pos.astype(np.float32), cov=cov.astype(np.float32), pts=pts.astype(np.float32), R=R.astype(np.float32))
+        return d
 
 
 def mean_points(ds: Frames) -> np.ndarray:
+    if ds.canon:  # 规范系里的平均形状（关掉增广，抽样每 4 帧）
+        aug, ds.augment = ds.augment, False
+        acc = np.zeros((ds.segs[0].pts.shape[1], 3))
+        idx = range(0, len(ds), 4)
+        for i in idx:
+            acc += ds[i]["pts"]
+        ds.augment = aug
+        return (acc / len(idx)).astype(np.float32)
     acc, n = 0.0, 0
     for s in ds.segs:
         acc = acc + np.asarray(s.pts[s.ok], np.float64).sum(0)

@@ -227,14 +227,15 @@ def cmd_make(a):
     excl = set()
     if a.split_csv:
         import csv
-        excl = {r["trial_id"] for r in csv.DictReader(open(a.split_csv)) if r["split"] == "test"}
+        # --split-use dev（默认）：排除 test 模板；test：只用 test 模板（留出测试集，12-23）
+        excl = {r["trial_id"] for r in csv.DictReader(open(a.split_csv)) if r["split"] != a.split_use}
     tmpl = [p for p in sorted(glob.glob(os.path.join(a.templates, "*.npz"))) if Path(p).stem not in excl]
     print(len(tmpl), "template rollouts (excluded test:", len(excl), ")")
     tq = [np.load(p)["qpos"] for p in tmpl]
     z0 = np.load(tmpl[0])
     ref = {k: z0[k] for k in ("joint_names", "jnt_qposadr", "jnt_dofadr", "jnt_width")}
     Path(a.out).mkdir(parents=True, exist_ok=True)
-    files = sorted(glob.glob(os.path.join(a.extract, "*.npz")))
+    files = sorted(f for d in a.extract.split(",") for f in glob.glob(os.path.join(d, "*.npz")))  # 多个模板库用逗号分隔
     if a.movies:
         keep = set(a.movies.split(","))
         files = [f for f in files if Path(f).stem in keep]
@@ -253,12 +254,22 @@ def cmd_make(a):
         if ok.mean() < a.min_good:
             summary.append((name, int(ok.sum()), 0, "few good frames")); print(name, "skip: good", int(ok.sum()), "/", len(ok)); continue
         idx = np.nonzero(ok)[0]
+        Tmean = {c: np.array([np.mean(T[f"phi_{c}"][idx]), np.mean(T[f"theta_{c}"][idx]), np.mean(T[f"eta_{c}"][idx])]) for c in ("L", "R")}
+        # --wing-recenter：MATLAB 模板里同段左右 phi 均值可差 60–130°（约 84% 的段 |L-R| > 20°），真实数据（本流程、JEB）两翅均值相同；
+        # 保留波形（幅度、相位），把每只翅的 phi / theta 均值换成本试验抽的共同均值（模板 theta 左右均值也差 12-14°，真实 1-3°，ctrl_119 / ctrl_009 / JEB 约 8-12）
+        phi0 = rng.uniform(*a.wing_recenter) if a.wing_recenter else float("nan")
+        theta0 = rng.uniform(6.0, 14.0) if a.wing_recenter else float("nan")
         cuts = np.linspace(0, len(idx), a.per_movie + 1).astype(int)  # 分层抽样：每层随机取一帧
         pick = [int(idx[rng.integers(cuts[i], max(cuts[i] + 1, cuts[i + 1]))]) for i in range(a.per_movie)]
         qpos, rows = [], []
-        for f in [f for f in pick for _ in range(a.variants)]:  # 每个底帧 K 个变体（体角、非翅关节模板各自重抽）
+        for f in [f for f in pick for _ in range(a.variants)]:  # 每个底帧 K 个变体（体角、非翅关节模板、翅增广各自重抽）
             yaw, pitch, roll = T["yaw"][f], T["pitch"][f], T["roll"][f]
-            if rng.random() < a.box_p:  # 绝对体角：yaw ±180、pitch ±box_pitch、roll ±box_roll 内均匀（翅相对身体不变）
+            sphere = rng.random() < a.sphere_p
+            if sphere:  # 全球面：yaw ±180、pitch ±90、roll ±180 内均匀（覆盖头朝下、倒飞、后空翻的任何姿态）
+                dy = rng.uniform(-180, 180)
+                dp = rng.uniform(-90, 90) - pitch
+                dr = rng.uniform(-180, 180) - roll
+            elif rng.random() < a.box_p:  # 绝对体角：yaw ±180、pitch ±box_pitch、roll ±box_roll 内均匀（翅相对身体不变）
                 dy = rng.uniform(-180, 180)
                 dp = rng.uniform(-a.box_pitch if a.box_pitch_min is None else a.box_pitch_min, a.box_pitch) - pitch
                 dr = rng.uniform(-a.box_roll, a.box_roll) - roll
@@ -273,6 +284,16 @@ def cmd_make(a):
             q[3:7] = qr
             bf = body_frame(Rg)
             tgt = {k: np.array([T[f"phi_{c}"][f], T[f"theta_{c}"][f], T[f"eta_{c}"][f]]) for k, c in SIDES.items()}
+            if a.wing_recenter:
+                for k, c in SIDES.items():
+                    tgt[k][0] = phi0 + (tgt[k][0] - Tmean[c][0])
+                    tgt[k][1] = theta0 + (tgt[k][1] - Tmean[c][1])
+            amp, dphi, sc = (rng.uniform(0.8, 1.2), rng.uniform(-30, 30), rng.uniform(1.0, 1.5)) if a.wing_aug else (1.0, 0.0, 1.0)
+            if a.wing_aug:  # 翅增广：拍动幅度 ×U(.8,1.2)（绕本段均值），左右 phi 偏置 U(-30,30)（L +d/2，R -d/2），theta/eta 偏离均值 ×U(1,1.5)
+                for k, c in SIDES.items():
+                    m = Tmean[c]
+                    tgt[k] = np.array([m[0] + (tgt[k][0] - m[0]) * amp + (dphi / 2 if c == "L" else -dphi / 2),
+                                       m[1] + (tgt[k][1] - m[1]) * sc, m[2] + (tgt[k][2] - m[2]) * sc])
             bad, res = False, {}
             for side in SIDES:
                 x, r = W.solve(side, q, bf, tgt[side])
@@ -284,7 +305,8 @@ def cmd_make(a):
             if bad:
                 continue
             qpos.append(q)
-            rows.append(dict(src=f, dyaw=dy, dpitch=dp, droll=dr, yaw=yaw + dy, pitch=pitch + dp, roll=roll + dr,
+            rows.append(dict(src=f, dyaw=dy, dpitch=dp, droll=dr, yaw=yaw + dy, pitch=pitch + dp, roll=roll + dr, sphere=int(sphere), phi0=phi0, theta0=theta0,
+                             wing_amp=amp, wing_dphi=dphi, wing_scale=sc,
                              **{f"phi_{k}": tgt[s_][0] for s_, k in SIDES.items()}, **{f"theta_{k}": tgt[s_][1] for s_, k in SIDES.items()},
                              **{f"eta_{k}": tgt[s_][2] for s_, k in SIDES.items()}, resid_L=res["left"], resid_R=res["right"], swapped=int(swapped)))
         if len(qpos) < 8:
@@ -313,6 +335,7 @@ def main():
     sub.choices["make"].add_argument("--extract", required=True)
     sub.choices["make"].add_argument("--templates", default="data/synth16k/assets/rollouts")
     sub.choices["make"].add_argument("--split-csv", default="")
+    sub.choices["make"].add_argument("--split-use", default="dev", choices=["dev", "test"], help="与 --split-csv 合用：用哪一半模板（test = 留出测试集）")
     sub.choices["make"].add_argument("--out", required=True)
     sub.choices["make"].add_argument("--per-movie", type=int, default=60)
     sub.choices["make"].add_argument("--seed", type=int, default=0)
@@ -329,6 +352,9 @@ def main():
     sub.choices["make"].add_argument("--box-pitch", type=float, default=80.0)
     sub.choices["make"].add_argument("--box-pitch-min", type=float, default=None, help="绝对体角 pitch 下限（默认 -box_pitch；2026-11-30 起 0 = 不生成头朝下）")
     sub.choices["make"].add_argument("--box-roll", type=float, default=80.0)
+    sub.choices["make"].add_argument("--sphere-p", type=float, default=0.0, help="变体按全球面（pitch ±90、roll ±180）均匀采样绝对体角的概率（12-23 起；优先于 --box-p）")
+    sub.choices["make"].add_argument("--wing-recenter", type=float, nargs=2, default=None, metavar=("LO", "HI"), help="每试验抽一个共同 phi 均值 U(LO,HI)，两翅各自保留波形、换均值（修 MATLAB 模板的左右 phi 偏置）；真实数据两翅均值约 95-110")
+    sub.choices["make"].add_argument("--wing-aug", action="store_true", help="翅增广：幅度 ×U(.8,1.2)、左右 phi 偏置 U(-30,30)、theta/eta 偏离均值 ×U(1,1.5)")
     sub.choices["make"].add_argument("--tag", default="", help="试验名后缀（v2 数据：_v2s<seed>、_c3s<seed>），放在 __pose 之前")
     sub.choices["make"].add_argument("--control-fps", type=int, default=0, help="rollout 的 control_dt = 1/此值（默认 = --fps）")
     p = sub.add_parser("extract")

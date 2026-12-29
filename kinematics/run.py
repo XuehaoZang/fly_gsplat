@@ -453,7 +453,8 @@ def wing_angles_in_smoothed_frame(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-FFNET_WEIGHTS = Path(__file__).resolve().parents[1] / "data/models/ffnet_v2.pt"
+FFNET_WEIGHTS = Path(__file__).resolve().parents[1] / "data/models/ffnet_v2.pt"  # 4 相机：v2（v21b）
+FFNET_WEIGHTS_3CAM = Path(__file__).resolve().parents[1] / "data/models/ffnet_g2_3cam.pt"  # 3 相机：第二代 g2c3x4_A（12-24）
 DEFAULT_PARAM_SET = {"plate": "ratio3_sh0_dense", "ffnet": "ratio3_sh0_dense_ds1"}
 
 
@@ -500,9 +501,9 @@ def main() -> None:
     except SystemExit:
         if args.method == "auto":
             raise
-    method = args.method if args.method != "auto" else ("ffnet" if cams == 4 else "plate")
-    if method == "ffnet" and cams == 3:
-        print("[kinematics] WARNING: ffnet on a 3-camera run (head/tail flips on ~10% of frames); plate is the 3-camera method")
+    method = args.method if args.method != "auto" else "ffnet"  # 12-28 起 3 相机也用 ffnet（第二代 3 相机权重）
+    if method == "ffnet" and cams == 3 and args.ffnet_weights == FFNET_WEIGHTS:
+        args.ffnet_weights = FFNET_WEIGHTS_3CAM
     param_set = args.param_set or DEFAULT_PARAM_SET[method]
     print(f"[kinematics] method {method} (cameras {cams}, --method {args.method}), param set {param_set}")
     to_lab = DATA_TO_LAB[args.up]

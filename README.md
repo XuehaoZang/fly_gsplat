@@ -8,14 +8,15 @@
 ## 流程
 
 ```
-原始数据 ──► 1 dataset ──► 2 train ─┬─► 3 gaussians ──► 4 segment ──► 5 kinematics (plate) ──► angles.csv   3 相机
+原始数据 ──► 1 dataset ──► 2 train ─┬─► 3 gaussians ──► 4 segment ──► 5 kinematics (plate) ──► angles.csv   --method plate
 (sparse.mat,   图像+相机+hull  splat.ply│  物理单位高斯表    body/wing 标签
  easyWand.mat)                         │  (轮廓清理，标 if_keep)
-                                       └───────────────────────────► 5 kinematics (ffnet) ──► angles.csv   4 相机
+                                       └───────────────────────────► 5 kinematics (ffnet) ──► angles.csv   默认（3、4 相机）
 ```
 
-v2（tag `fly-gsplat-v2`）：第 5 步 `--method auto`（默认）按相机数选方法。**4 台相机用 ffnet**：网络直接读第 2 步的高斯（1/2 分辨率，
-参数组 `ratio3_sh0_dense_ds1`），不需要第 3、4 步；**3 台相机用平板法**（第 3–5 步，即 v1）。两者共用同一套角度定义和平滑。
+v2（tag `fly-gsplat-v2`）：第 5 步默认 ffnet，网络直接读第 2 步的高斯（1/2 分辨率，参数组 `ratio3_sh0_dense_ds1`），不需要第 3、4 步；
+权重按相机数选：4 台 `data/models/ffnet_v2.pt`，3 台 `data/models/ffnet_g2_3cam.pt`（第二代，2026-12-29 合入；此前 3 相机用平板法）。
+平板法（第 3–5 步，即 v1）保留为 `--method plate`。两者共用同一套角度定义和平滑；拍动平面固定在体系里（见第 5 节）。
 
 | # | 模块 | 粒度 | 输入 | 输出 |
 |---|---|---|---|---|
@@ -23,7 +24,7 @@ v2（tag `fly-gsplat-v2`）：第 5 步 `--method auto`（默认）按相机数�
 | 2 | `train/` | 逐帧（2 个 GPU 并行） | `f####/` | `splat.ply`、`dataparser_transforms.json` |
 | 3 | `gaussians/` | 逐帧 | `splat.ply` + `dataparser_transforms.json`，另读第 1 步的图像和 `transforms.json`（轮廓清理） | `gaussian_features_f####.csv` 和 `_marked.csv`（多一列 `if_keep`，默认全保留） |
 | 4 | `segment/` | **整段** | 一段连续帧的 `_marked.csv` | `gaussian_features_f####_labeled.csv` |
-| 5 | `kinematics/` | **整段** | plate：一段连续帧的 `_labeled.csv`（另读同目录 `splat.ply`）；ffnet：一段连续帧的 `splat.ply` + 权重 `data/models/ffnet_v2.pt` | `kinematics/angles.csv`（+ `angles.meta.json`；ffnet 另有 `angles.gauss.npz`） |
+| 5 | `kinematics/` | **整段** | plate：一段连续帧的 `_labeled.csv`（另读同目录 `splat.ply`）；ffnet：一段连续帧的 `splat.ply` + 权重 `data/models/ffnet_v2.pt`（4 相机）/ `ffnet_g2_3cam.pt`（3 相机） | `kinematics/angles.csv`（+ `angles.meta.json`；ffnet 另有 `angles.gauss.npz`） |
 
 横跨各模块的部分：`eval/viz/`（任意阶段的输出都能直接查看）、`eval/`（合成数据 GT 打分，**尚未实现**）、`utils/`（公共函数：`camera.py` 相机换算、`geometry.py` 几何原语、`pointcloud.py` kNN 连通分量）。
 
@@ -151,7 +152,7 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
   5. 左右翻转纠正：平滑体坐标系里左翅展指向右侧且右翅展指向左侧时交换两翅（`wing_swapped`）。
   6. 弦向 = 平板法向 × 翅展；符号 = 前缘朝运动方向（翅展的帧间变化）+ 逐帧连续链（`wing.resolve_chord_signs`）。
   7. φ/θ/η 在**平滑后的体坐标系**里计算（逐帧体坐标系下的值保留为 `*_rawbody`）。φ、η 以整段圆均值为中心表示（不在 ±180° 处折回，切口远离数据，也不会像逐帧 unwrap 那样累积整圈漂移）。
-  角度约定与 JEB 外壳法（`hullAna_class.bodyAngles/wingAngles`）相同，用 JEB 自己的向量逐帧核对过（9 个角度差 0.000°）：φ 的侧向参考是 x_sp × n_sp，前拍极限附近 ≈ 0°、后拍极限附近 ≈ 180°，左右翅相同；拍动平面法向 = x_body 绕 y_body 转 −45°，朝下时改转 +45°。
+  角度约定与 JEB 外壳法（`hullAna_class.bodyAngles/wingAngles`）相同，用 JEB 自己的向量逐帧核对过（9 个角度差 0.000°）：φ 的侧向参考是 x_sp × n_sp，前拍极限附近 ≈ 0°、后拍极限附近 ≈ 180°，左右翅相同；拍动平面法向 = x_body 绕 y_body 转 −45°，固定在体系里。JEB 还有一条重力规则（法向朝下时改转 +45°），会让翅角定义在头朝下约 45° 以上或大 roll 时跳变，后空翻、俯仰扰动段无法用；2026-12-29 起不用它（`body.stroke_plane_normal`），正常飞行帧不受影响（头不朝下、roll 不大时两个定义给同一个法向）。在此之前交付的结果（control 012/013、opto 013–017）是旧定义。
   8. 翅角平滑（`smooth.py`，移植 MATLAB `smoothWingAngles.m`，窗口按 fps 换算）：`wing_masked` 帧（segment 低置信即两翅粘连，或平板内点质量 < 0.4）当作缺失，PCHIP 补（段首段尾帧照常参与：2026-12-02 前它们也被当作缺失、填成最近值，每段首尾各 round(36 × fps / 16000) 帧的翅角平滑列是平线；合成 4 个验证段整段 φ RMSE 20 → 4，段中逐位不变）；另加 φ 自身 Hampel；η 判反段（与迭代参考相差 > 90°）只在计算平滑曲线时翻转 180°，原始 η 和弦向量不改 → `phi/theta/eta_{L,R}_smooth`。
   9. 翅角门控 `--wing-qc {off,strict}`（`wing_qc.py`，默认 strict；2026-11-15 由沙箱 T3 的 evidence_eta_strict 合入，数值原样）：在第 8 步平滑**之前**，把 θ、η 的坏帧置空（之后同样 PCHIP 补）。
      - 模块：`kinematics/wing_qc.py`（判据）+ `run.smooth_wing_columns`（平滑）。输入：run 内部的 φ/θ/η 原始角、`span_{L,R}`、`plate_n_{L,R}`、`segment_low_conf`、`wing_swapped`、`wing_masked_{L,R}`。输出：θ、η 的 `*_smooth`、`eta_flipfix_*`，以及每帧屏蔽标记 `qc_mask_{theta,eta}_{L,R}` 和诊断列 `qc_evid/z/r/rev/Tloc/period`（见下）。
@@ -165,11 +166,14 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 
 ---
 
-## 5b. kinematics/ffnet — 4 相机：网络从高斯直接出角度（v2）
+## 5b. kinematics/ffnet — 网络从高斯直接出角度（v2 4 相机；第二代 3 相机）
 
-- 调用：`kinematics.run --method ffnet`（4 台相机时 `auto` 就选它）。需要 CUDA，单进程，每段 480 帧约 25 秒（RTX A5000）。
-- 输入：`<run>/ratio3_sh0_dense_ds1/f####/splatfacto/<时间戳>/{splat.ply, dataparser_transforms.json}`，权重 `data/models/ffnet_v2.pt`（87 MB，不进 git；sha256 `7a963d2e6d8e79bb5b09cc4e365448271744a39926853fcd6c5d432eddb34eef`，也写进每段的 `angles.meta.json`；NAS 备份 `Z:\Xuehao\fly_gsplat_models\ffnet_v2.pt`；`--ffnet-weights` 可换）。
-- 输出：`kinematics/angles.csv`（列同平板法的 `io.OUTPUT_COLUMNS` + `*_smooth`，另有 `hinge_*`、`body_cm_*`；没有平板、QC 诊断列）、`kinematics/angles.gauss.npz`（`fids, off, probs`：第 i 帧的高斯 = `off[i]:off[i+1]`，行序 = `splat.ply`，`probs` = body / wing_L / wing_R / floater 的概率）。`eval.viz.export` 读到 `angles.gauss.npz` 时用网络的类别着色（需 `--param-set ratio3_sh0_dense_ds1`）。
+- 调用：`kinematics.run`（默认 `--method auto` = ffnet；`--method plate` 走平板法）。需要 CUDA，单进程，每段 480 帧约 25 秒（RTX A5000）。
+- 输入：`<run>/ratio3_sh0_dense_ds1/f####/splatfacto/<时间戳>/{splat.ply, dataparser_transforms.json}`，权重按 `train_meta.json` 里的相机数选（`--ffnet-weights` 可换；sha256 写进每段的 `angles.meta.json`；都不进 git，NAS 备份 `Z:\Xuehao\fly_gsplat_models\`）：
+  - 4 相机 `data/models/ffnet_v2.pt`（87 MB，sha256 `7a963d2e6d8e79bb5b09cc4e365448271744a39926853fcd6c5d432eddb34eef`）；
+  - 3 相机 `data/models/ffnet_g2_3cam.pt`（第二代 g2c3x4_A，87 MB，sha256 `b71b1b22bc57cf3266ae1a64b6098fad2b394c2ba9b1a8496ac7a385130c7405`）。
+- 输出：`kinematics/angles.csv`（列同平板法的 `io.OUTPUT_COLUMNS` + `*_smooth`，另有 `hinge_*`、`body_cm_*`、`ffnet_log_err`；没有平板、QC 诊断列）、`kinematics/angles.gauss.npz`（`fids, off, probs, log_err`：第 i 帧的高斯 = `off[i]:off[i+1]`，行序 = `splat.ply`，`probs` = body / wing_L / wing_R / floater 的概率）。
+  `ffnet_log_err` 是第二代权重的逐帧置信：网络预测的 log10(平均表面点误差 mm)，越小越可信，用来标崩溃帧（合成测试上 Spearman 0.84，去掉最不可信的 20% 帧崩溃率减半）；v2 权重没有置信头，该列无意义。`eval.viz.export` 读到 `angles.gauss.npz` 时用网络的类别着色（需 `--param-set ratio3_sh0_dense_ds1`）。
 - 原理：GaussNet 把每帧高斯（实验室系，减帧中心）体素化成 48³ × 10 通道，3D 卷积编码，解码出 5100 个有序表面点（模板点序）并给每个高斯分 4 类；角度由点按合成 GT 的同一定义算出（`adapter.py`：胸部、翅的刚体拟合给翅根和弦向），再走与平板法相同的平滑。没有逐帧连续性假设，单帧可用。
 
 | 模块 | 输入 → 输出 |
@@ -187,8 +191,12 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
   1. 姿态试验：`python -m kinematics.ffnet.posegen extract --root <Analysis 目录> --expr 113|119 --out outputs/ffnet/pose/extract<expr>`，再 `posegen make --extract ... --templates data/synth16k/assets/rollouts --split-csv kinematics/ffnet/split.csv --per-movie 24 --variants 2 --box-p 0.6 --seed 101 --tag _v2s1`（3 相机 `--seed 201 --tag _c3s1 --fps 8000`；`split.csv` 是合成段按模板分组的 dev/test 划分，test 模板不用）→ 渲染（`synth16k-render` 分支的 `eval.render.run`，commit d62baa5：`--up`、`--membrane-alpha U(0.20,0.55)`、`--body-gray U(0.13,0.21)`）→ 第 1、2 步（`ratio3_sh0_dense_ds1`；4 相机 2000 次迭代、ctrl_009 标定，3 相机 750 次、ctrl_119 标定）。生产脚本见原型分支 `ffnet-proto`（tag `ffnet-proto-v21b`）。
   2. 缓存：`python -m kinematics.ffnet.data --segs Mov010,...,<试验名>`（需要 `eval-synth` 工作树，`FFNET_EVAL` 指定路径）。
   3. 训练：`python -m kinematics.ffnet.train --run v2`，把 `outputs/ffnet/runs/v2/weights.pt` 拷成 `data/models/ffnet_v2.pt`。
+- 第二代 3 相机权重 `ffnet_g2_3cam.pt`（g2c3x4_A，2026-12-24；分支 `ffnet-gen2`）。与 v2 的差别：
+  - 输入先转到由高斯算出的规范坐标系（`data.canon_frame`：不透明度加权 PCA，符号由三阶矩定；`train.py --canon`，权重里记 `canon`），输出转回，网络对任意旋转等变，能处理头朝下、倒飞、后空翻的姿态（v2 只训 pitch ≥ 0）；
+  - 多一个置信头 `net.head_conf` → `ffnet_log_err`；
+  - 训练数据只有姿态试验（`--no-synth`）：`posegen make --extract <113,119,34 三个模板库> --per-movie 24 --variants 2 --sphere-p 0.5 --wing-aug --wing-recenter 90 110 --max-movies 150 --fps 8000`，种子 1–4 各一套（`--tag _g2c3{,b,c,d}`），渲染 3 相机（ctrl_119 标定，`--up +z`）→ 第 1、2 步（`ratio3_sh0_dense_ds1`，750 次）→ `data.py`（`FFNET_POSE_RECON=outputs/pose_g2 FFNET_POSE_GT=data/pose_g2 FFNET_CACHE=outputs/ffnet_g2/cache`）→ `train.py --run g2c3x4_A --canon --no-synth --min-pitch none --rot-deg 180 --rot-p 1 --val-pose-every 10 --pose-glob '*_g2c3__pose,*_g2c3b__pose,*_g2c3c__pose,*_g2c3d__pose'`（24842 训练 / 2783 验证帧，18 epoch）。`--sphere-p`：一半变体的绝对体角在整个球面上均匀；`--wing-recenter`：MATLAB 模板左右翅 φ 均值差 60–130°（真实两翅相同），换成共同均值；`--wing-aug`：拍动幅度、左右 φ 偏置、θ/η 幅度的随机增广。
+  - 真实 ctrl_119 21 段对 MATLAB 外壳法（中位 MAD，°）：yaw/pitch/roll 0.69/0.54/1.23（平板法 0.64/0.57/0.89），翅 4.84（平板法 6.62），崩溃帧 0.85%（平板法 0.85%，v2 权重约 10% 头尾判反）；同数据换种子重训：身体差 ≤0.1、翅 0.4、崩溃 0.8%。合成 3 相机测试 31 段崩溃 8.7%（v2 48%）。roll 仍比平板法差约 0.3°。
 - 已知局限：
-  - 3 台相机上不用 ffnet：头尾判反约 10% 帧（v1 平板法 0 翻转），`--method ffnet` 强制时打印警告。
   - 真实 4 相机对 JEB（15 段高置信帧）：翅 θ、η 略好于 v1，身体（尤其 roll 1.2° vs 0.7°）略差，身体错误帧 1.3% vs 0.3%；JEB 自身噪声大，这些差别不确定。
   - 合成到真实的差距：真实 ds1 高斯的不透明度比合成低、腿伸展（合成里收着），增强只部分覆盖。
   - 在别的机器上训练的段，`train_meta.json` 的 `data_dir` 在本机不存在，`auto` 数不出相机数会报错，需显式给 `--method`。
@@ -231,7 +239,7 @@ data/ctrl_009/003/calibration_easyWandData.mat              easyWand 标定（�
 1. yaw 仍有同号正偏差（9 段里 8 段 > 0，中位 +1.1°），比 v1 的 +3～+4.7° 小。
 2. φ 左右反号偏差：φL 偏负、φR 偏正（中位 −1.6 / +1.6°），原因未查。
 3. 身体角段首段尾 36 帧按设计保持平线（翅角不再是）；GPU 非确定性使同一输入两次运行的个别帧 yaw 可差 2–5°（体轴端点选择放大约 10 µm 的点差）。
-4. 3 相机仍用 plate：段首若 η 判反，前面没有参照帧可纠正（测试 Mov174 f0–f10 ηR 翻 180°，整段 ηR RMSE 21°，段中 5.4°）。
+4. 3 相机当时仍用 plate：段首若 η 判反，前面没有参照帧可纠正（测试 Mov174 f0–f10 ηR 翻 180°，整段 ηR RMSE 21°，段中 5.4°）。2026-12-29 起 3 相机改用第二代 ffnet（5b 节）。
 
 ---
 
@@ -251,7 +259,7 @@ python -m dataset.make_hull         --data data/<run> [--frames 425-905]
 python -m train.run                 --config train/configs/<run>.json --engine fast        # 量产；--engine ns 为旧的 ns-train 路径
 python -m gaussians.run             --run <recon_dir> --data data/<run>
 python -m segment.run               --run <recon_dir> --fps 16000
-python -m kinematics.run            --run <recon_dir> --up=-z --fps 16000              # 4 相机 -> ffnet（读 ds1 高斯，可跳过第 3、4 步）；3 相机 -> plate
+python -m kinematics.run            --run <recon_dir> --up=-z --fps 16000              # ffnet（读 ds1 高斯，可跳过第 3、4 步；权重按相机数选）；--method plate 走第 3–5 步
 python -m eval.viz.export           --run <recon_dir> [<recon_dir> ...] --out outputs/viz
 python -m eval.viz.view             --data outputs/viz          # 浏览器打开 http://localhost:8765
 # python -m eval.synth              --trial LOW                 # 尚未实现

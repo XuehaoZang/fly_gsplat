@@ -140,6 +140,7 @@ class GaussNet(nn.Module):
         self.fc = nn.Sequential(nn.Flatten(), nn.Linear(chans[-1] * g_last ** 3, hidden), nn.ReLU(inplace=True), nn.Dropout(0.1))
         self.head_points = nn.Linear(hidden, P * 3)
         self.head_angles = nn.Linear(hidden, 6)
+        self.head_conf = nn.Linear(hidden, 1)  # 12-23：预测该帧 log10(平均点误差 mm)，交付时作置信度/崩溃标记
         with torch.no_grad():
             self.head_points.weight.mul_(0.01)
             self.head_points.bias.copy_(mean_points.reshape(-1).float())
@@ -213,6 +214,7 @@ class GaussNet(nn.Module):
                         g["cov"], g["op"][..., None], rel, (nn_d / 0.01)[..., None], e], -1)
         out["logits"] = self.cls(cf)
         out["angles"] = self.head_angles(h) * 90.0
+        out["log_err"] = self.head_conf(h)[:, 0]
         out["vstats"] = vstats
         return out
 
@@ -221,7 +223,10 @@ def load_model(weights: Path, dev) -> GaussNet:
     ck = torch.load(weights, map_location=dev)
     a = ck["args"]
     m = GaussNet(ck["mean_points"], grid=a["grid"], side_cm=a["side_cm"], sub=a["sub"], n_dec=a["n_dec"], knn=a["knn"]).to(dev)
-    m.load_state_dict(ck["model"]); m.eval()
+    missing, unexpected = m.load_state_dict(ck["model"], strict=False)
+    assert not unexpected and all(k.startswith("head_conf.") for k in missing), (missing, unexpected)  # v2 权重没有置信头
+    m.canon = bool(a.get("canon", False))  # A 路线权重：输入要先 canon_frame，输出转回
+    m.eval()
     return m
 
 
@@ -248,6 +253,8 @@ def collate(items: list[dict]) -> dict:
         out["pts"] = torch.from_numpy(np.stack([it["pts"] for it in items]))
         out["ang"] = torch.from_numpy(np.stack([it["ang"] for it in items]))
         out["aux_ok"] = torch.tensor([it["aux_ok"] for it in items])
+    if "R" in items[0]:
+        out["R"] = torch.from_numpy(np.stack([it["R"] for it in items]))
     return out
 
 

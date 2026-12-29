@@ -115,11 +115,12 @@ def y_body_from_roll(x_body: np.ndarray, roll_deg: float) -> np.ndarray:
 
 
 def stroke_plane_normal(x_body: np.ndarray, y_body: np.ndarray) -> np.ndarray:
-    """拍动平面法向：x_body 绕 y_body 转 -45°；结果朝下（与 UP 点积 < 0）时改转 +45°（同 JEB BodyAxesYZ）。"""
-    n_sp = geo.rodrigues_rotate(x_body, y_body, math.radians(-STROKE_PLANE_PITCH_DEG))
-    if float(np.dot(n_sp, UP)) < 0.0:
-        n_sp = geo.rodrigues_rotate(x_body, y_body, math.radians(STROKE_PLANE_PITCH_DEG))
-    return n_sp
+    """拍动平面法向：x_body 绕 y_body 转 -45°，固定在体系里。
+
+    JEB BodyAxesYZ 还有一条重力规则（法向朝下时改转 +45°），会让翅角定义在头朝下约 45° 以上或大 roll 时跳变，
+    后空翻、俯仰扰动段无法用；2026-12-23 起不用它，翅角在任何身体姿态下都是同一个定义。
+    """
+    return geo.rodrigues_rotate(x_body, y_body, math.radians(-STROKE_PLANE_PITCH_DEG))
 
 
 def estimate_body_frame(body_xyz: np.ndarray, x_body: np.ndarray, y_body: np.ndarray) -> BodyFrame:
